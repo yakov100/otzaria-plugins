@@ -1,0 +1,29 @@
+# Development-only files. The leading underscore marks everything that exists
+# for the browser preview harness and must never reach a user's installation:
+# the host stub, the test pages, and artifacts written back by the dev server.
+_dev_stub.js
+_preview.html
+_hebcal_test.html
+_calc_test.html
+_model_test.html
+_reminder_test.html
+_e2e_test.html
+_node_test.js
+_out/
+
+# The docs say *.md is excluded automatically, but that only holds from 0.9.97 -
+# the 0.9.96 packer bundles it. Excluded explicitly so the archive stays lean.
+README.md
+_shot.html
+
+# Store assets, not runtime files. The docs say screenshots/ is excluded
+# automatically, but like *.md that only holds from 0.9.97 - the 0.9.96 packer
+# bundles the folder and adds ~230KB to every user's install. They are uploaded
+# to the store listing separately.
+screenshots/
+
+# Otzaria's crash reporter (Sentry) writes this into whatever directory it is
+# launched from, which can be the plugin folder while packing. On 0.9.96 dot
+# folders are not excluded automatically, so it lands in the archive - and it
+# carries an installation_id that identifies this machine. Never ship it.
+.sentry-native/

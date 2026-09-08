@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head><meta charset="utf-8"><title>reminder test</title></head>
+<body>
+<pre id="out">running…</pre>
+<script src="_dev_stub.js"></script>
+<script src="js/hebcal.js"></script>
+<script src="js/calc.js"></script>
+<script src="js/model.js"></script>
+<script src="js/reminder.js"></script>
+<script>
+/* The reminder decides when to speak, and every one of its answers depends on
+   the wall clock. So the clock is the thing the test controls: `at()` freezes
+   Date on a chosen day and minute, and the assertions are all of the form "at
+   this time, on this record, does it speak". */
+var lines = [], pass = 0, fail = 0;
+function check(label, actual, expected) {
+  var ok = actual === expected;
+  if (ok) pass++; else fail++;
+  lines.push((ok ? 'PASS' : 'FAIL') + '  ' + label + ': ' + actual + (ok ? '' : '  EXPECTED ' + expected));
+}
+function done() {
+  lines.push('');
+  lines.push(pass + ' pass, ' + fail + ' fail');
+  document.getElementById('out').textContent = lines.join('\n');
+}
+
+var RealDate = window.Date;
+/* Freeze the wall clock on one day and minute. `new Date()` inside the modules
+   yields the frozen moment; `Date.now()` is left real, since the throttles it
+   feeds measure elapsed time rather than time of day. */
+function at(dayKey, hh, mm) {
+  var g = Hebcal.keyToYmd(dayKey);
+  var frozen = new RealDate(g.year, g.month - 1, g.day, hh, mm, 0);
+  function Fake(a) { return arguments.length ? new RealDate(a) : frozen; }
+  Fake.prototype = RealDate.prototype;
+  Fake.now = RealDate.now;
+  window.Date = Fake;
+}
+
+/* What the last ui.show* call said, so a test can tell "spoke" from "spoke
+   about the wrong seder". */
+var shown = [];
+function lastMessage() { return shown.length ? shown[shown.length - 1] : null; }
+/* Answers the dialog the way a user would, and remembers that it was asked. */
+var confirmAnswer = true, confirms = [];
+/* Surfaces the host can refuse. A background instance does not necessarily have
+   somewhere to put every kind of UI, and the reminder has to survive that. */
+var confirmWorks = true, messageWorks = true;
+function refused() {
+  return Promise.resolve({ success: false, data: null,
+    error: { code: 'error.unsupported_context', message: 'no surface', category: 'unsupported' } });
+}
+/* How many times a month's records were read from storage. The reminder wakes
+   up every minute now, so what a quiet wake-up costs is part of its contract. */
+var monthReads = 0;
+var realCall = Otzaria.call;
+Otzaria.call = function (method, payload) {
+  if (method === 'storage.get' && String(payload.key).indexOf('m:') === 0) monthReads++;
+  if (method === 'app.getInfo') return Promise.resolve({ success: true, data: { version: hostVersion }, error: null });
+  if (method === 'ui.showConfirm') {
+    if (!confirmWorks) return refused();
+    confirms.push({ title: payload.title, content: payload.content });
+    return Promise.resolve({ success: true, data: { confirmed: confirmAnswer }, error: null });
+  }
+  if (method === 'ui.showMessage' || method === 'ui.showSuccess') {
+    if (!messageWorks) return refused();
+    shown.push({ method: method, message: payload.message, tapEvent: payload.tapEvent || null });
+  }
+  return realCall(method, payload);
+};
+var hostVersion = '0.9.96';
+
+var DAY = '2026-09-07';
+
+async function reset() {
+  localStorage.clear();
+  Model.clearCache();
+  shown = [];
+  confirms = [];
+  monthReads = 0;
+  confirmAnswer = true;
+  confirmWorks = true;
+  messageWorks = true;
+  await Model.loadSettings();
+  // Default hours: seder א 09:00-13:00, seder ב 16:00-19:00.
+}
+
+(async function () {
+  try {
+
+  lines.push('--- when it stays quiet ---');
+  await reset();
+  at(DAY, 8, 30);
+  check('לפני תחילת הסדר', await Reminder.check(), false);
+  at(DAY, 14, 30);
+  check('בין הסדרים', await Reminder.check(), false);
+  at(DAY, 20, 0);
+  check('אחרי הסדר האחרון', await Reminder.check(), false);
+  at('2026-09-12', 10, 0);   // Saturday - outside the study week
+  check('יום שאין בו סדר', await Reminder.check(), false);
+
+  lines.push('');
+  lines.push('--- when it speaks ---');
+  await reset();
+  confirmAnswer = false;   // asked, not answered: these check the asking
+  at(DAY, 9, 20);
+  check('בתוך הסדר, טרם נרשם', await Reminder.check(), true);
+  check('השאלה נוקבת בסדר הנכון', confirms[0].title.indexOf('סדר א׳') === 0, true);
+
+  lines.push('');
+  lines.push('--- once, not twice ---');
+  at(DAY, 9, 25);
+  check('קריאה שנייה באותו סדר', await Reminder.check(), false);
+  at(DAY, 12, 0);
+  check('עוד שעתיים באותו סדר', await Reminder.check(), false);
+  at(DAY, 16, 10);
+  check('הסדר הבא כן נשאל בנפרד', await Reminder.check(), true);
+  check('והשאלה על סדר ב׳', confirms[confirms.length - 1].title.indexOf('סדר ב׳') === 0, true);
+
+  lines.push('');
+  lines.push('--- a seder already dealt with ---');
+  await reset();
+  at(DAY, 9, 5);
+  await Model.loadMonth(DAY.slice(0, 7));
+  await Model.punch(DAY, 'a', '09:05');
+  at(DAY, 9, 30);
+  check('אחרי שנרשמה הגעה', await Reminder.check(), false);
+
+  await reset();
+  await Model.loadMonth(DAY.slice(0, 7));
+  await Model.updateSeder(DAY, 'a', function (s) { s.absent = true; });
+  at(DAY, 9, 30);
+  check('אחרי שסומן חיסור', await Reminder.check(), false);
+
+  lines.push('');
+  lines.push('--- the setting ---');
+  await reset();
+  Model.getSettings().reminder.enabled = false;
+  await Model.saveSettings();
+  at(DAY, 9, 30);
+  check('כשהתזכורת כבויה', await Reminder.check(), false);
+
+  lines.push('');
+  lines.push('--- host version decides which surface carries the question ---');
+  /* Before 0.9.97 a message cannot be tapped, so the question goes in a dialog,
+     which is the only surface with a button on it. Confirming records the
+     arrival there and then - the point of the whole feature is not having to
+     open the plugin for it. */
+  await reset();
+  hostVersion = '0.9.96';
+  at(DAY, 9, 30);
+  await Reminder.check();
+  check('0.9.96 - נשאלת שאלה בדיאלוג', confirms.length, 1);
+  check('0.9.96 - הכותרת נוקבת בסדר ובשעתו', confirms[0].title, 'סדר א׳ התחיל ב־09:00');
+  check('0.9.96 - השאלה אינה נוקבת בשעה', /\d\d:\d\d/.test(confirms[0].content), false);
+  Model.clearCache();
+  await Model.loadMonth(DAY.slice(0, 7));
+  check('0.9.96 - אישור רשם הגעה', Model.sederRecord(DAY, 'a').events.length, 1);
+  check('0.9.96 - בשעה הנוכחית', Model.sederRecord(DAY, 'a').events[0].t, '09:30');
+  check('0.9.96 - והוצגה הודעת אישור', lastMessage().message, 'נרשמה הגעה ב־09:30');
+
+  await reset();
+  hostVersion = '0.9.96';
+  confirmAnswer = false;
+  at(DAY, 9, 30);
+  await Reminder.check();
+  check('0.9.96 - ביטול אינו רושם דבר', Model.sederRecord(DAY, 'a'), null);
+  at(DAY, 10, 0);
+  check('0.9.96 - ואינו נשאל שוב באותו סדר', await Reminder.check(), false);
+
+  await reset();
+  hostVersion = '0.9.97';
+  at(DAY, 9, 30);
+  await Reminder.check();
+  check('0.9.97 - הודעה לחיצה, בלי דיאלוג', confirms.length, 0);
+  check('0.9.97 - עם אירוע לחיצה', lastMessage().tapEvent, Reminder.TAP_EVENT);
+  check('0.9.97 - מזמינה ללחוץ', lastMessage().message.indexOf('לחצו') > 0, true);
+  /* Otzaria sizes the strip to the text, so length is a visual property and
+     not just wording: past about thirty characters it wraps onto a second
+     line and starts taking real screen from the book behind it. */
+  check('0.9.97 - ההודעה נשארת בשורה אחת', lastMessage().message.length <= 32, true);
+
+  lines.push('');
+  lines.push('--- a surface the host will not give us ---');
+  /* The mark that says "this seder has been asked about" must cost a question
+     the user actually saw. Written before the attempt, a refused dialog used to
+     silence the seder for the rest of the day with nothing to show for it. */
+  await reset();
+  hostVersion = '0.9.96';
+  confirmWorks = false;
+  at(DAY, 9, 30);
+  check('דיאלוג שנדחה - נופל להודעה', await Reminder.check(), true);
+  check('וההודעה מפנה לתוסף', lastMessage().message.indexOf('פתחו') > 0, true);
+
+  await reset();
+  hostVersion = '0.9.96';
+  confirmWorks = false;
+  messageWorks = false;
+  at(DAY, 9, 30);
+  check('כששום משטח אינו זמין - לא נשאל', await Reminder.check(), false);
+  // The whole point: nothing was delivered, so nothing was marked, and the
+  // next wake-up tries again instead of skipping the day in silence.
+  confirmWorks = true;
+  at(DAY, 9, 40);
+  check('והניסיון הבא אינו נחסם', await Reminder.check(), true);
+  check('הפעם השאלה הגיעה', confirms.length, 1);
+
+  lines.push('');
+  lines.push('--- the tap records the arrival ---');
+  // Its own state and its own clock: leaning on whatever the section above left
+  // behind made this read 09:40 the moment a case was inserted before it.
+  await reset();
+  at(DAY, 9, 30);
+  await Reminder.handleTap({ payload: { dayKey: DAY, sederId: 'a' } });
+  Model.clearCache();
+  await Model.loadMonth(DAY.slice(0, 7));
+  var rec = Model.sederRecord(DAY, 'a');
+  check('נרשם אירוע אחד', rec.events.length, 1);
+  check('והוא כניסה', rec.events[0].k, 'in');
+  check('בשעה הנוכחית ולא בשעת הפתיחה', rec.events[0].t, '09:30');
+
+  // A second tap on the same message - the host can deliver one twice - must
+  // not append an exit on top of the arrival it just recorded.
+  await Reminder.handleTap({ payload: { dayKey: DAY, sederId: 'a' } });
+  Model.clearCache();
+  await Model.loadMonth(DAY.slice(0, 7));
+  check('לחיצה חוזרת אינה רושמת יציאה', Model.sederRecord(DAY, 'a').events.length, 1);
+
+  lines.push('');
+  lines.push('--- the sedarim the day actually runs ---');
+  /* The reminder asks the timetable which sedarim run today, not how many the
+     plugin was written with. A third one has to be reminded about, and one
+     switched off for this weekday has to be left alone. */
+  await reset();
+  Model.addSeder(DAY, 'סדר לילה');
+  Model.getSettings().schedules[Model.getSettings().schedules.length - 1].c =
+    { start: '20:00', end: '22:00', shortExitMinutes: 10, grades: Model.defaultGrades() };
+  await Model.saveSettings();
+  at(DAY, 20, 30);
+  check('סדר שלישי נשאל עליו', await Reminder.check(), true);
+  check('והשאלה עליו', confirms[confirms.length - 1].title.indexOf('סדר לילה') === 0, true);
+
+  await reset();
+  Model.addSeder(DAY, 'סדר לילה');
+  Model.getSettings().schedules[Model.getSettings().schedules.length - 1].c =
+    { start: '20:00', end: '22:00', shortExitMinutes: 10, grades: Model.defaultGrades() };
+  Model.setDaySedarim(DAY, Hebcal.weekday(DAY), ['a', 'b']);
+  await Model.saveSettings();
+  at(DAY, 20, 30);
+  check('סדר שאינו מתקיים היום - שותק', await Reminder.check(), false);
+
+  lines.push('');
+  lines.push('--- what a quiet wake-up costs ---');
+  /* The reminder is woken every minute so that a timetable edited in the
+     visible tab is noticed within the minute. That is only affordable because a
+     wake-up outside the hours answers itself from the timetable alone, without
+     going back to storage for the month's records. */
+  await reset();
+  at(DAY, 14, 30);            // between the sedarim
+  await Reminder.check();
+  check('בין הסדרים - אין קריאה לרשומות החודש', monthReads, 0);
+  at(DAY, 9, 20);             // inside seder א
+  confirmAnswer = false;
+  await Reminder.check();
+  check('בתוך הסדר - כן נקראות', monthReads > 0, true);
+
+  lines.push('');
+  lines.push('--- the timer knows when to wake ---');
+  await reset();
+  at(DAY, 8, 0);
+  check('הסדר הבא הבוקר', Reminder.nextStart(DAY, 8 * 60), 9 * 60);
+  check('אחרי סדר א׳ - סדר ב׳', Reminder.nextStart(DAY, 10 * 60), 16 * 60);
+  check('אחרי האחרון - אין', Reminder.nextStart(DAY, 20 * 60), null);
+  check('ביום ללא סדר - אין', Reminder.nextStart('2026-09-12', 8 * 60), null);
+
+  } catch (e) {
+    fail++;
+    lines.push('THREW  ' + (e && e.stack ? e.stack : e));
+  }
+  window.Date = RealDate;
+  done();
+})();
+</script>
+</body>
+</html>

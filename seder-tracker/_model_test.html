@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head><meta charset="utf-8"><title>model test</title></head>
+<body>
+<pre id="out">running…</pre>
+<script src="_dev_stub.js"></script>
+<script src="js/hebcal.js"></script>
+<script src="js/calc.js"></script>
+<script src="js/model.js"></script>
+<script>
+/* Persistence-level assertions. Deliberately separate from _calc_test.html so
+   the storage layer can be exercised without app.js, which needs a live DOM. */
+var lines = [], pass = 0, fail = 0;
+function check(label, actual, expected) {
+  var ok = actual === expected;
+  if (ok) pass++; else fail++;
+  lines.push((ok ? 'PASS' : 'FAIL') + '  ' + label + ': ' + actual + (ok ? '' : '  EXPECTED ' + expected));
+}
+function done() {
+  lines.push('');
+  lines.push(pass + ' pass, ' + fail + ' fail');
+  document.getElementById('out').textContent = lines.join('\n');
+}
+
+/* A backup written by schema 2: the schedule entries predate `weekDays` and
+   `grades`, which lived on `sedarim` at the time. Restoring one used to replace
+   the defaults wholesale and leave isOffDay reading a field that was not there. */
+var OLD_BACKUP = {
+  format: 'otzaria-seder-tracker', version: 1, exportedAt: '2026-01-01T00:00:00Z',
+  settings: {
+    version: 2, calendarKind: 'hebrew', viewMode: 'calendar',
+    weekDays: [0, 1, 2, 3, 4, 5],
+    schedules: [{ from: '0000-01-01', a: { start: '08:30', end: '12:45' }, b: { start: '16:00', end: '19:00' } }],
+    sedarim: {
+      a: { label: 'סדר א׳', shortExitMinutes: 7,
+           grades: [{ maxMinutes: 12, name: 'חסד', isLate: false }, { maxMinutes: null, name: 'איחור', isLate: true }] },
+      b: { label: 'סדר ב׳', shortExitMinutes: 9,
+           grades: [{ maxMinutes: 5, name: 'חסד', isLate: false }, { maxMinutes: null, name: 'איחור', isLate: true }] }
+    },
+    noSeder: [], categories: {}
+  },
+  months: { '2026-08': { '2026-08-17': { a: { events: [{ k: 'in', t: '09:00' }, { k: 'out', t: '13:00' }] } } } }
+};
+
+(async function () {
+  localStorage.clear();
+  Model.clearCache();   // storage and the in-memory month cache must be reset together
+  await Model.loadSettings();
+
+  lines.push('--- restoring a schema-2 backup ---');
+  var n = await Model.importAll(JSON.parse(JSON.stringify(OLD_BACKUP)));
+  check('חודשים ששוחזרו', n, 1);
+
+  var entry = Model.scheduleFor('2026-08-17');
+  check('weekDays הועתקו לרשומה המתוארכת', JSON.stringify(entry.weekDays), '[0,1,2,3,4,5]');
+  check('הדרגות של המשתמש נשמרו', entry.a.grades.length, 2);
+  check('שם הדרגה נשמר', entry.a.grades[0].name, 'חסד');
+  check('סף היציאה הקצרה נשמר', entry.a.shortExitMinutes, 7);
+  check('סף שונה לסדר ב׳ נשמר בנפרד', entry.b.shortExitMinutes, 9);
+  check('השעות מהגיבוי נשמרו', entry.a.start, '08:30');
+  check('הסכימה סומנה כמעודכנת', Model.getSettings().version, 7);
+
+  var threw = null;
+  try { Model.isOffDay('2026-08-17'); } catch (e) { threw = e.message; }
+  check('isOffDay אינו קורס', threw, null);
+
+  var def = null;
+  try { def = Model.defFor('a', '2026-08-17'); } catch (e) { threw = e.message; }
+  check('defFor מחזיר דרגות', def && def.grades ? def.grades.length : 0, 2);
+  check('הרישום מהגיבוי נטען', JSON.stringify(Model.sederRecord('2026-08-17', 'a').events.length), '2');
+
+  /* Storage written by a build newer than this one must keep its own number,
+     or rolling back would quietly disown whatever that build added. */
+  /* A third and fourth seder survive a reload.
+     The defaults describe two, so the migration had nothing shaped like a third
+     to copy and threw on every load - which broke the plugin completely for
+     exactly the people who used the feature, and only from the second launch,
+     so nothing that added a seder and carried on in the same page ever saw it. */
+  lines.push('--- a third seder survives a restart ---');
+  localStorage.clear();
+  Model.clearCache();
+  await Model.loadSettings();
+  Model.addSeder(Hebcal.todayKey(), 'סדר צהריים');
+  Model.addSeder(Hebcal.todayKey(), 'סדר לילה');
+  await Model.saveSettings();
+
+  // The reload every launch does: settings read back from storage, migrated.
+  Model.clearCache();
+  var reloaded = null, threw = null;
+  try { reloaded = await Model.loadSettings(); } catch (e) { threw = String(e); }
+  check('טעינה מחדש אינה נופלת', threw, null);
+  check('ארבעה סדרים עדיין מוגדרים', Model.sederIds().join(','), 'a,b,c,d');
+  check('והשם שניתן נשמר', reloaded.sedarim.c.label, 'סדר צהריים');
+  check('ולסדר הרביעי יש שעות', !!Model.defFor('d', Hebcal.todayKey()).start, true);
+  check('וכולם רצים היום', Model.sederIdsFor(Hebcal.todayKey()).join(','), 'a,b,c,d');
+
+  /* Backup and restore with four sedarim. importAll runs the same migration
+     that a launch does, on settings written by whatever build made the file -
+     so a backup taken with four sedarim has to come back with four. */
+  lines.push('');
+  lines.push('--- backup and restore with four sedarim ---');
+  var payload4 = await Model.exportAll();
+  localStorage.clear();
+  Model.clearCache();
+  await Model.loadSettings();
+  check('לפני שחזור - שני סדרים', Model.sederIds().join(','), 'a,b');
+  var threw4 = null;
+  try { await Model.importAll(JSON.parse(JSON.stringify(payload4))); }
+  catch (e) { threw4 = String(e); }
+  check('שחזור אינו נופל', threw4, null);
+  check('ארבעת הסדרים חזרו', Model.sederIds().join(','), 'a,b,c,d');
+  check('והשמות איתם', Model.getSettings().sedarim.c.label, 'סדר צהריים');
+  check('וכולם רצים', Model.sederIdsFor(Hebcal.todayKey()).join(','), 'a,b,c,d');
+
+  lines.push('');
+  lines.push('--- storage from a newer build ---');
+  var future = JSON.parse(JSON.stringify(OLD_BACKUP));
+  future.settings.version = 99;
+  await Model.importAll(future);
+  check('גרסה חדשה יותר אינה מונמכת', Model.getSettings().version, 99);
+
+  lines.push('--- backup contents ---');
+  localStorage.clear();
+  Model.clearCache();   // storage and the in-memory month cache must be reset together
+  await Model.loadSettings();
+  await Model.updateSeder('2026-07-06', 'a', function (s) { s.events = [{ k: 'in', t: '09:00' }, { k: 'out', t: '13:00' }]; });
+  await Model.updateSeder('2026-08-06', 'a', function (s) { s.events = [{ k: 'in', t: '09:00' }, { k: 'out', t: '13:00' }]; });
+  Model.clearCache();
+  await Model.loadMonth('2026-08');            // one month opened, one never touched
+  var payload = await Model.exportAll();
+  check('הגיבוי כולל גם חודש שלא נפתח', Object.keys(payload.months).sort().join(','), '2026-07,2026-08');
+
+  /* A cached month is exported by copy, so an edit after the backup was taken
+     cannot reach backwards into it. */
+  await Model.updateSeder('2026-08-06', 'a', function (s) { s.events.push({ k: 'in', t: '14:00' }); });
+  check('גיבוי שנלקח אינו משתנה בדיעבד', payload.months['2026-08']['2026-08-06'].a.events.length, 2);
+
+  lines.push('--- undo restore ---');
+  localStorage.clear();
+  Model.clearCache();   // storage and the in-memory month cache must be reset together
+  await Model.loadSettings();
+  await Model.updateSeder('2026-08-06', 'a', function (s) { s.events = [{ k: 'in', t: '10:00' }, { k: 'out', t: '12:00' }]; });
+  await Model.importAll(JSON.parse(JSON.stringify(OLD_BACKUP)));
+  check('אחרי שחזור - הרישום מהקובץ', !!Model.sederRecord('2026-08-17', 'a'), true);
+  await Model.undoRestore();
+  check('אחרי ביטול - הרישום המקורי חזר', Model.sederRecord('2026-08-06', 'a').events[0].t, '10:00');
+  check('אחרי ביטול - מה שיובא הוסר', Model.sederRecord('2026-08-17', 'a'), null);
+  var undoThrew = null;
+  try { Model.isOffDay('2026-08-06'); } catch (e) { undoThrew = e.message; }
+  check('ביטול השחזור אינו משאיר הגדרות שבורות', undoThrew, null);
+
+
+  // ---- a seder that runs only on some weekdays ----
+  // The setting existed but only inside the per-weekday hours card, so people
+  // named their sedarim after days instead and every study day showed all of
+  // them - and reported each one missing on days it never ran.
+  lines.push('--- סדר שרץ רק בחלק מהימים ---');
+  localStorage.clear();
+  Model.clearCache();
+  await Model.loadSettings();
+  var DS = Model.getSettings();
+  DS.sedarim = { a: { label: 'סדר א׳' }, b: { label: 'מוצ״ש' }, c: { label: 'יום שישי' } };
+  var DE = DS.schedules[0];
+  DE.sedarim = ['a', 'b', 'c'];
+  DE.byDay = {};
+  DE.c = { start: '10:00', end: '12:30', shortExitMinutes: 10, grades: Model.defaultGrades() };
+  var SUN = '2026-08-16', FRI = '2026-08-21', SAT = '2026-08-22';
+  check('לפני - כל הסדרים בכל יום', Model.sederIdsFor(SUN).join(','), 'a,b,c');
+  Model.setSederDay('2026-08-01', 'b', 0, false);
+  Model.setSederDay('2026-08-01', 'b', 5, false);
+  Model.setSederDay('2026-08-01', 'c', 0, false);
+  Model.setSederDay('2026-08-01', 'c', 6, false);
+  check('ראשון - רק סדר א׳', Model.sederIdsFor(SUN).join(','), 'a');
+  check('שישי - סדר א׳ ויום שישי', Model.sederIdsFor(FRI).join(','), 'a,c');
+  check('שבת - סדר א׳ ומוצ״ש', Model.sederIdsFor(SAT).join(','), 'a,b');
+  // The settings screen edits the period, not the day the month opens on - a
+  // seder switched off on that weekday used to vanish from the screen entirely,
+  // taking the controls that would have switched it back on with it.
+  check('מסך ההגדרות עדיין רואה את שלושתם', Model.sederIdsOfPeriod(FRI).join(','), 'a,b,c');
+  check('והשעות שלו שרדו', Model.defFor('c', SUN).start, '10:00');
+  // Switching every day back on leaves no rule behind at all: "runs always" is
+  // the absence of an exception, not an exception that happens to allow all.
+  Model.setSederDay('2026-08-01', 'b', 0, true);
+  Model.setSederDay('2026-08-01', 'b', 5, true);
+  Model.setSederDay('2026-08-01', 'c', 0, true);
+  Model.setSederDay('2026-08-01', 'c', 6, true);
+  check('החזרה מלאה מוחקת את החריגה', JSON.stringify(Model.scheduleFor('2026-08-01').byDay), '{}');
+  // Emptying a weekday is allowed, and is the only way to say it now: the row
+  // of study-day tick boxes that used to say it is gone, and a day nobody ticks
+  // on any seder is a day without seder.
+  Model.setSederDay('2026-08-01', 'a', 0, false);
+  Model.setSederDay('2026-08-01', 'b', 0, false);
+  Model.setSederDay('2026-08-01', 'c', 0, false);
+  check('יום שכובו בו כל הסדרים ריק', Model.sederIdsFor(SUN).join(','), '');
+  check('והוא יום ללא סדר', Model.isOffDay(SUN), true);
+  check('ושבוע הלימוד נגזר מזה', Model.scheduleFor('2026-08-01').weekDays.indexOf(0), -1);
+  Model.setSederDay('2026-08-01', 'a', 0, true);
+  check('החזרת סדר אחד מחזירה את היום', Model.isOffDay(SUN), false);
+
+  // ---- display order ----
+  // Adding a seder hands out the next free id, so a named seder created between
+  // two numbered ones was drawn between them - and 'סדר א׳' and 'סדר ב׳', which
+  // read as a pair, sat at opposite ends of the filter row.
+  lines.push('--- סדר התצוגה ---');
+  localStorage.clear();
+  Model.clearCache();
+  await Model.loadSettings();
+  var OS = Model.getSettings();
+  OS.sedarim = { a: { label: 'סדר א׳' }, b: { label: 'יום שישי' },
+                 c: { label: 'מוצ״ש' }, d: { label: 'סדר ב׳' } };
+  OS.schedules[0].sedarim = ['a', 'b', 'c', 'd'];
+  check('הממוספרים ראשונים ואז השאר', Model.sederIds().join(','), 'a,d,b,c');
+  // The numbering is read off the label, so renaming is all it takes.
+  OS.sedarim.c.label = 'סדר ג׳';
+  check('שינוי שם מכניס סדר לתוך המספור', Model.sederIds().join(','), 'a,d,c,b');
+  OS.sedarim.c.label = 'מוצ״ש';
+  // A geresh is the character people leave out when they retype a label, so it
+  // must not decide whether a seder counts as numbered.
+  OS.sedarim.d.label = 'ב';
+  check('גם בלי גרש', Model.sederIds().join(','), 'a,d,b,c');
+  OS.sedarim.d.label = 'סדר ב׳';
+  // Nothing numbered at all: the ids keep the order they were handed out in.
+  OS.sedarim = { a: { label: 'שחרית' }, b: { label: 'יום שישי' }, c: { label: 'מוצ״ש' } };
+  check('בלי ממוספרים - סדר המזהים', Model.sederIds().join(','), 'a,b,c');
+
+
+  // ---- rules that change in the middle of a month ----
+  // A kollel that moves seder ב from 16:00 to 16:15 on the 15th is the case
+  // this whole dating scheme exists for, and until now the settings screen
+  // could only ever say "the first of the month".
+  lines.push('--- שינוי באמצע חודש ---');
+  localStorage.clear();
+  Model.clearCache();
+  await Model.loadSettings();
+  Model.updateSchedule('2026-08-15', function (e) { e.b.start = '16:15'; }, false);
+  check('לפני התאריך - השעה הישנה', Model.defFor('b', '2026-08-14').start, '16:00');
+  check('מהתאריך - השעה החדשה', Model.defFor('b', '2026-08-15').start, '16:15');
+  check('וגם בחודש הבא', Model.defFor('b', '2026-09-20').start, '16:15');
+
+  // "From here on" has to reach past a rule that already starts later. A change
+  // made on the 15th used to stop dead at the next entry, and the old hours came
+  // back with nothing on screen to say so.
+  Model.updateSchedule('2026-10-01', function (e) { e.a.start = '08:00'; }, false);
+  Model.updateSchedule('2026-08-20', function (e) { e.b.start = '16:30'; }, false);
+  check('השינוי עובר את הכלל המאוחר', Model.defFor('b', '2026-10-05').start, '16:30');
+  // And it carries only what it changed: the later rule goes on differing in
+  // everything this edit did not touch.
+  check('ומה שלא נגע בו נשאר', Model.defFor('a', '2026-10-05').start, '08:00');
+  check('והעבר לא זז', Model.defFor('b', '2026-08-19').start, '16:15');
+
+  // Undoing a dated change hands those days back to the rule before it.
+  check('אי אפשר לבטל את הכלל הראשון', Model.removeScheduleEntry('0000-01-01'), false);
+  check('ביטול שינוי', Model.removeScheduleEntry('2026-08-20'), true);
+  check('והימים חזרו לכלל שקדם', Model.defFor('b', '2026-08-25').start, '16:15');
+  check('רשימת השינויים', Model.scheduleEntries().map(function (e) { return e.from; }).join(','),
+        '0000-01-01,2026-08-15,2026-10-01');
+
+  // A seder that starts in the middle of a month has no hours at all on the
+  // rule that governs the days before it, and those days are still drawn - as
+  // an empty column, since it does not run on them. Reading the hours off
+  // nothing threw, which stayed invisible for as long as every rule began on
+  // the first of a month.
+  Model.addSeder('2026-08-15', 'מוצ׳ש');
+  check('הסדר החדש רץ מהתאריך', Model.sederIdsOfPeriod('2026-08-15').indexOf('c') >= 0, true);
+  check('ואינו רץ לפניו', Model.sederIdsOfPeriod('2026-08-10').indexOf('c') >= 0, false);
+  check('ויום שקדם לו נשלף בלי להתרסק', typeof Model.defFor('c', '2026-08-10').start, 'string');
+
+  done();
+})().catch(function (e) {
+  lines.push('FAIL  התרסקות: ' + e.message);
+  fail++;
+  done();
+});
+</script>
+</body>
+</html>

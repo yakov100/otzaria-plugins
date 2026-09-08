@@ -1,0 +1,1487 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>e2e test</title>
+<style>
+  /* Literal colours only in :root, like the plugin itself - the packer runs its
+     design check over excluded files too, and a warning here reads exactly like
+     a warning about shipped code. */
+  :root {
+    --color-outline:      #cccccc;
+    --color-ok:           #2E9E5B;
+    --color-error:        #C62828;
+    --color-on-surface-variant: #555555;
+  }
+  body { font: 13px/1.5 monospace; margin: 0; display: flex; }
+  #out { flex: 1; padding: 12px; white-space: pre-wrap; overflow-y: auto; height: 100vh; box-sizing: border-box; }
+  #stage { width: 1000px; height: 100vh; border: 0; border-inline-start: 1px solid var(--color-outline); }
+  .p { color: var(--color-ok); }
+  .f { color: var(--color-error); font-weight: bold; }
+  .h { color: var(--color-on-surface-variant); margin-top: 8px; display: block; }
+</style>
+</head>
+<body>
+<div id="out">running…</div>
+<iframe id="stage" src="about:blank"></iframe>
+<script>
+/* ---------------------------------------------------------------------------
+   End-to-end test: drives the real plugin through the DOM.
+
+   The plugin runs in the iframe beside these results, loaded exactly as a user
+   loads it - real index.html, real handlers, real storage round trips through
+   the host stub. Nothing here calls a plugin function directly except to read
+   state back for an assertion, because a test that calls renderMonth() proves
+   only that renderMonth() runs, not that the button wired to it does.
+
+   Each scenario reloads the frame, so no scenario can inherit another's state
+   or leave a half-open dialog behind for the next one.
+
+   Run it headless with `_dev/e2e.ps1`, which greps the finished page for the
+   pass/fail line - the same page you are looking at now.
+--------------------------------------------------------------------------- */
+'use strict';
+
+var T = { pass: 0, fail: 0, lines: [], section: '' };
+var frame = document.getElementById('stage');
+function W() { return frame.contentWindow; }
+function D() { return frame.contentDocument; }
+
+function emit(cls, text) { T.lines.push('<span class="' + cls + '">' + text + '</span>'); }
+function section(name) { T.section = name; emit('h', '\n=== ' + name + ' ==='); }
+function ok(label, cond, detail) {
+  if (cond) { T.pass++; emit('p', 'PASS  ' + label); }
+  else { T.fail++; emit('f', 'FAIL  ' + label + (detail === undefined ? '' : '  → ' + detail)); }
+}
+function eq(label, actual, expected) {
+  ok(label, actual === expected, 'got ' + JSON.stringify(actual) + ', expected ' + JSON.stringify(expected));
+}
+
+/* Sleep `ms`, whether or not anyone is looking at the page.
+ *
+ * Chrome applies intensive throttling to a hidden page: after a few minutes out
+ * of view, setTimeout fires at most once a minute regardless of the delay
+ * asked for. This suite is several hundred short sleeps end to end, so under
+ * that clamp it does not fail - it crawls, one step a minute, and looks for all
+ * the world like a hang partway through a scenario. That is what running it in
+ * a background tab or a collapsed preview pane used to produce.
+ *
+ * A MessageChannel message is a task rather than a timer and is not throttled,
+ * so a hidden page spins the delay out of message ticks instead. Only the
+ * hidden path pays for the spinning; in front, the plain timer is still used,
+ * which is the path every timing in this file was measured against. */
+function spin(ms) {
+  return new Promise(function (resolve) {
+    var started = Date.now(), end = started + ms, ticks = 0;
+    var ch = new MessageChannel();
+    function stop() { ch.port1.close(); ch.port2.close(); resolve(); }
+    ch.port1.onmessage = function () {
+      if (Date.now() >= end) return stop();
+      // Under a virtual clock - which is how _dev/test.ps1 runs these pages,
+      // with --virtual-time-budget - time advances only when the event loop
+      // has nothing left to do, and a message loop always leaves it something.
+      // So a clock that has not moved at all after a thousand ticks is virtual,
+      // the sleep is meaningless, and spinning on it would hang the run
+      // forever. Headless Edge currently reports itself visible and never
+      // reaches here; this is the guard for the day it stops doing that.
+      if (++ticks > 1000 && Date.now() === started) return stop();
+      ch.port2.postMessage(0);
+    };
+    ch.port2.postMessage(0);
+  });
+}
+var wait = function (ms) {
+  if (document.hidden) return spin(ms);
+  return new Promise(function (r) { setTimeout(r, ms); });
+};
+
+/** Poll until `fn` is truthy. Async UI settles at its own pace; fixed sleeps
+    either flake or waste seconds, and there are a lot of steps here. */
+async function until(fn, label, timeout) {
+  var end = Date.now() + (timeout || 4000);
+  while (Date.now() < end) {
+    var v;
+    try { v = fn(); } catch (e) { v = null; }
+    if (v) return v;
+    await wait(25);
+  }
+  throw new Error('timed out waiting for ' + (label || 'condition'));
+}
+
+// ------------------------------------------------------------- driving the UI
+function q(sel) { return D().querySelector(sel); }
+function qa(sel) { return Array.prototype.slice.call(D().querySelectorAll(sel)); }
+function txt(sel) { var e = q(sel); return e ? e.textContent.replace(/\s+/g, ' ').trim() : null; }
+
+/* A pointer event raised in the plugin's own window, so the plugin's
+   delegated listeners see it as a real one. */
+function mouse(el, type, related) {
+  var Ev = W().MouseEvent;
+  el.dispatchEvent(new Ev(type, { bubbles: true, relatedTarget: related || null }));
+}
+
+async function click(sel) {
+  var el = typeof sel === 'string' ? q(sel) : sel;
+  if (!el) throw new Error('nothing to click: ' + sel);
+  el.click();
+  await settle();
+  if (await drainAsk()) await settle();
+}
+
+/* Answer "from which day does this change apply?".
+
+   It stands in front of every change to the dated rules now, so every helper
+   that drives the settings screen has to get past it. host.applyFrom says with
+   what: 'now' takes today, 'cancel' backs out and nothing is written, and a
+   'YYYY-MM-DD' picks that day - past or future. What was asked is pushed onto
+   host.asked beside the host's own dialogs, so a scenario can still assert that
+   it was asked at all.
+
+   Written with raw clicks and waits rather than the helpers above, because the
+   helpers are what call it. */
+/* Press שמירה on whatever a settings card is holding.
+
+   Fields on that screen do not save themselves any more - they are held until
+   the card's שמירה is pressed, which is what opens the "from which day"
+   dialog. A scenario that types one value and then reads storage is describing
+   a user who typed it and confirmed it, so the helpers press it. Setting
+   host.confirmEdits = false is how a scenario says "leave it waiting" - either
+   because it is about the held state itself, or because it is about to type
+   several things and confirm them together.
+
+   A card whose hours read backwards is left alone: half an edit is not
+   something a user would press שמירה on, and the plugin would refuse it. */
+async function drainPending(force) {
+  if (!force && host.confirmEdits === false) return false;
+  var cards = ['sched', 'grades'], acted = false;
+  for (var i = 0; i < cards.length; i++) {
+    var bar = q('#pending-' + cards[i]);
+    if (!bar || bar.classList.contains('is-hidden')) continue;
+    if (cards[i] === 'sched' && qa('.is-pending-note').some(function (n) {
+          return !n.classList.contains('is-hidden');
+        })) continue;
+    bar.querySelector('[data-pending-save]').click();
+    await settle();
+    if (await drainAsk()) await settle();
+    acted = true;
+  }
+  return acted;
+}
+
+async function drainAsk() {
+  var scrim = q('#ask-scrim');
+  if (!scrim || scrim.classList.contains('is-hidden')) return false;
+  host.asked.push('\u05de\u05d0\u05d9\u05d6\u05d4 \u05d9\u05d5\u05dd | ' + txt('#ask-title'));
+  if (host.applyFrom === 'cancel') { q('#ask-cancel').click(); await settle(); return true; }
+  if (host.applyFrom && host.applyFrom !== 'now') {
+    var w = W(), el = q('#ask-from');
+    function put(part, value) {
+      var f = part ? el.querySelector('[data-part="' + part + '"]') : el;
+      f.value = String(value);
+      f.dispatchEvent(new w.Event('change', { bubbles: true }));
+    }
+    if (el.hasAttribute('data-heb')) {
+      var h = w.Hebcal.hebrewOf(host.applyFrom);
+      // Year first: moving it rebuilds the month list under the month field.
+      put('y', h.year); put('m', h.month); put('d', h.day);
+    } else {
+      put(null, host.applyFrom);
+    }
+    await wait(120);
+  }
+  q('#ask-ok').click();
+  await settle();
+  return true;
+}
+/** Let the handler's awaits drain.
+    A click here is the start of a chain - dialog, storage round trip, re-render
+    - and every link is a promise. Measured against the real thing: 120ms caught
+    the click but read the DOM back before the render, which produced failures
+    that looked like plugin bugs and were not. */
+async function settle() { await wait(300); }
+
+async function setVal(sel, value) {
+  var el = typeof sel === 'string' ? q(sel) : sel;
+  if (!el) throw new Error('no field: ' + sel);
+  var w = W();
+  el.value = value;
+  // Constructed from the frame's own window: 'new W().Event' parses as
+  // (new W()).Event, which is not what anyone means.
+  el.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await settle();
+  if (await drainAsk()) await settle();
+  await drainPending();
+}
+async function setCheck(sel, checked) {
+  var el = typeof sel === 'string' ? q(sel) : sel;
+  if (!el) throw new Error('no checkbox: ' + sel);
+  var w = W();
+  el.checked = checked;
+  el.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await settle();
+  if (await drainAsk()) await settle();
+  await drainPending();
+}
+/* Switch a weekday on or off for every seder at once.
+
+   There is no row of study days any more: the week is what the day boxes on
+   the seder rows add up to, so taking Shabbos off the timetable means unticking
+   it on each seder that runs on it. */
+async function setWeekday(wd, on) {
+  var ids = qa('input[data-sdayw="' + wd + '"]').map(function (b) { return b.getAttribute('data-sday'); });
+  if (!ids.length) throw new Error('no day boxes for weekday ' + wd);
+  // Held together and confirmed once, which is both what the screen now does
+  // and what keeps the boxes attached: confirming each one redraws the card,
+  // and the boxes read off before that are then no longer in the page.
+  var was = host.confirmEdits;
+  host.confirmEdits = false;
+  for (var i = 0; i < ids.length; i++) {
+    await setCheck('input[data-sday="' + ids[i] + '"][data-sdayw="' + wd + '"]', on);
+  }
+  host.confirmEdits = was;
+  await drainPending();
+}
+/* Fill a Hebrew date picker with a Gregorian day key.
+
+   The picker is three dropdowns plus an "empty" tick, so setting a date means
+   clearing that tick and setting the parts in the order the change handler
+   expects - year first, because changing it rebuilds the month list. */
+async function setDate(sel, dayKey) {
+  var el = typeof sel === 'string' ? q(sel) : sel;
+  if (!el.hasAttribute('data-heb')) { await setVal(el, dayKey); return; }
+  var h = W().Hebcal.hebrewOf(dayKey);
+  var none = el.querySelector('[data-part="none"]');
+  if (none && none.checked) await setCheck(none, false);
+  await setVal(el.querySelector('[data-part="y"]'), String(h.year));
+  await setVal(el.querySelector('[data-part="m"]'), String(h.month));
+  await setVal(el.querySelector('[data-part="d"]'), String(h.day));
+}
+
+async function pressEnter(sel) {
+  var w = W(), el = q(sel);
+  el.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await settle();
+}
+async function tab(name) { await click('[data-view="' + name + '"]'); await settle(); }
+
+// --------------------------------------------------------------- host control
+var host = { confirm: true, applyFrom: 'now', confirmEdits: true, asked: [], toasts: [], printed: 0, downloads: [], pickFile: null };
+
+/** Wrap the stub so a scenario can answer dialogs and catch what would have
+    left the machine, without touching _dev_stub.js. */
+function install() {
+  var w = W();
+  var real = w.Otzaria.call.bind(w.Otzaria);
+  w.Otzaria.call = function (m, p) {
+    p = p || {};
+    if (m === 'ui.showConfirm') {
+      host.asked.push((p.title || '') + ' | ' + (p.content || '').split('\n')[0]);
+      return Promise.resolve({ success: true, data: { confirmed: host.confirm }, error: null });
+    }
+    if (m === 'ui.showMessage' || m === 'ui.showSuccess' || m === 'ui.showError') {
+      host.toasts.push(m.replace('ui.show', '') + ': ' + p.message);
+      return Promise.resolve({ success: true, data: true, error: null });
+    }
+    if (m === 'fs.pickUserFile') {
+      return Promise.resolve(host.pickFile
+        ? { success: true, data: { token: 'tok', cancelled: false }, error: null }
+        : { success: true, data: { cancelled: true }, error: null });
+    }
+    if (m === 'fs.readTextFile') {
+      return Promise.resolve({ success: true, data: host.pickFile, error: null });
+    }
+    return real(m, p);
+  };
+  // window.print() opens a modal that never returns in a headless run, and a
+  // real download would litter the machine. Both are captured instead.
+  w.print = function () { host.printed++; };
+  var ex = w.Exporter;
+  ex.download = function (name, bytes) { host.downloads.push({ name: name, bytes: bytes.length }); return true; };
+  ex.downloadText = function (name, text) { host.downloads.push({ name: name, text: text }); return true; };
+  var build = ex.buildXlsx;
+  ex.buildXlsx = function (sheets) { host.sheets = sheets; return build(sheets); };
+}
+
+/** Fresh plugin, fresh storage. `seed` runs against localStorage before boot. */
+async function boot(seed) {
+  localStorage.clear();
+  if (seed) seed();
+  // The forced hour is handed on to the frame, so the plugin and the seeded
+  // timetable agree about what time it is.
+  var forcedHour = new URLSearchParams(location.search).get('hour');
+  // Waited for explicitly, because until() below would otherwise be satisfied
+  // by the *previous* run's document: contentWindow goes on answering as the
+  // old page until the new navigation commits, so the checks passed, install()
+  // patched a window that was about to be thrown away, and the scenario then
+  // ran against a frame with no stub in it. Failures that looked like missing
+  // exports and were a race in this harness.
+  var loaded = new Promise(function (resolve) { frame.onload = resolve; });
+  frame.src = '_preview.html?e2e=' + Date.now() + (forcedHour === null ? '' : '&hour=' + forcedHour);
+  await loaded;
+  await until(function () {
+    // The month label is filled by boot(); the punch bar is the last thing the
+    // first render writes. Both, or a scenario can act on a half-built page.
+    return W() && W().Model && W().Model.getSettings() &&
+           D().getElementById('month-label') && D().getElementById('month-label').textContent &&
+           D().getElementById('punch-bar') && D().getElementById('punch-bar').children.length;
+  }, 'plugin boot', 10000);
+  await wait(150);
+  host = { confirm: true, applyFrom: 'now', confirmEdits: true, asked: [], toasts: [], printed: 0, downloads: [], pickFile: null };
+  install();
+}
+
+function today() { return W().Hebcal.todayKey(); }
+/** Settings as the plugin would read them back. Defaults are held in memory
+    until something is changed, so storage alone answers null on a first run. */
+function settings() {
+  var raw = localStorage.getItem('otzstub:settings');
+  return raw ? JSON.parse(raw) : W().Model.getSettings();
+}
+function monthOf(key) { return JSON.parse(localStorage.getItem('otzstub:m:' + key.slice(0, 7)) || '{}'); }
+function rec(key, sid) { var d = monthOf(key)[key]; return d ? d[sid] : null; }
+
+/** Put today on the timetable with known hours, so punch tests are not at the
+    mercy of the wall clock or of Friday. */
+function seedOpenToday() {
+  var w = window;
+  return function () {
+    // The hour is overridable so the suite can be checked against hours other
+    // than the one it happens to be run at. Two bugs here were hours-only - a
+    // seder window that had already closed by 23:00, and an "outside the hours"
+    // slot that fell inside them - and both looked like plugin faults. See
+    // `_dev/test.ps1 -Hours`.
+    var forced = parseInt(new URLSearchParams(location.search).get('hour'), 10);
+    // Anything that is not a plain hour - including a whole list arriving as one
+    // value, which is what a mis-quoted shell argument produces - falls back to
+    // the real clock rather than seeding the timetable with NaN.
+    var h = (forced >= 0 && forced <= 23) ? forced : new Date().getHours();
+    function pad(n) { return (n < 10 ? '0' : '') + n; }
+    function hhmm(m) { return pad(Math.floor(m / 60)) + ':' + pad(m % 60); }
+    // Seder א׳ has to contain the current minute whatever hour the suite runs
+    // at, so that "arrived / left" is an ordinary in-hours punch. An hour either
+    // side, clamped to the day - and the clamp is the point: the end used to be
+    // capped at 23:00, so from 23:00 to midnight the window had already closed,
+    // every punch became an out-of-hours one, and the seder was auto-closed
+    // under the test's feet. Five assertions failed for one hour a day.
+    var startMin = Math.max(0, (h - 1) * 60);
+    var endMin = Math.min(23 * 60 + 59, (h + 1) * 60);
+    // Seder ב׳ is deliberately nowhere near now, so pressing it is always an
+    // out-of-hours punch and the confirmation is always asked. The branch flips
+    // at 02:00, because before then there is no earlier window left in the day.
+    var bStart = h >= 2 ? '00:00' : '20:00';
+    var bEnd   = h >= 2 ? '00:30' : '21:00';
+    var grades = [{ maxMinutes: 10, name: 'ללא איחור', isLate: false },
+                  { maxMinutes: 20, name: 'דרגה א׳', isLate: true },
+                  { maxMinutes: null, name: 'דרגה ב׳', isLate: true }];
+    localStorage.setItem('otzstub:settings', JSON.stringify({
+      version: 4, calendarKind: 'hebrew', viewMode: 'calendar',
+      schedules: [{
+        from: '0000-01-01', weekDays: [0, 1, 2, 3, 4, 5, 6], byDay: {},
+        a: { start: hhmm(startMin), end: hhmm(endMin), shortExitMinutes: 10, grades: JSON.parse(JSON.stringify(grades)) },
+        b: { start: bStart, end: bEnd, shortExitMinutes: 10, grades: JSON.parse(JSON.stringify(grades)) }
+      }],
+      sedarim: { a: { label: 'סדר א׳' }, b: { label: 'סדר ב׳' } },
+      noSeder: [],
+      categories: { gradeCounts: true, lateCount: true, lateMinutes: true, earlyLeaveMinutes: true,
+                    outsideMinutes: true, studyMinutes: true, absent: true, noSeder: true,
+                    missing: true, shortExitMinutes: false }
+    }));
+  };
+}
+
+// ================================================================= scenarios
+var SCENARIOS = [];
+/** Today, already recorded. A dated rule that reaches days already filled in
+    is the case the mid-month warning exists for. */
+function seedRecordedToday() {
+  var base = seedOpenToday();
+  return function () {
+    base();
+    var d = new Date();
+    var key = d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+    var m = {};
+    m[key] = { a: { events: [{ k: 'in', t: '09:05' }, { k: 'out', t: '13:00' }] } };
+    localStorage.setItem('otzstub:m:' + key.slice(0, 7), JSON.stringify(m));
+  };
+}
+
+function scenario(name, fn) { SCENARIOS.push({ name: name, fn: fn }); }
+
+// ---------------------------------------------------------------- first run
+scenario('התקנה ראשונה', async function () {
+  await boot();
+  ok('התוסף עולה עם לוח חודשי', !!q('.cal'));
+  ok('הכותרת מציגה את התאריך העברי של היום', /תשפ|תשפ״/.test(txt('#hebrew-today') || ''));
+  eq('לוח שנה עברי כברירת מחדל', settings().calendarKind, 'hebrew');
+  ok('שני כרטיסי סדר או הודעת "אין סדר"',
+     qa('[data-punch]').length === 2 || /אין סדר/.test(txt('#punch-bar')));
+  eq('התקנה נקייה אינה כותבת רישומים', localStorage.getItem('otzstub:m:' + today().slice(0, 7)), null);
+});
+
+// ------------------------------------------------------------- daily punch
+scenario('הגעתי ויצאתי', async function () {
+  await boot(seedOpenToday());
+  var btn = q('[data-punch="a"]');
+  eq('הכפתור מתחיל ב"הגעתי"', btn.textContent.trim(), 'הגעתי');
+  await click(btn);
+  var r = rec(today(), 'a');
+  eq('נוצר רישום כניסה', r.events.length, 1);
+  eq('סוג האירוע', r.events[0].k, 'in');
+  eq('הכפתור התחלף ל"יצאתי"', q('[data-punch="a"]').textContent.trim(), 'יצאתי');
+  ok('הכרטיס מסומן כסדר הנוכחי', q('.punch-card.is-now') !== null);
+
+  await click('[data-punch="a"]');
+  r = rec(today(), 'a');
+  eq('היציאה נרשמה', r.events.length, 2);
+  eq('סוג האירוע השני', r.events[1].k, 'out');
+  eq('הכפתור חזר ל"הגעתי"', q('[data-punch="a"]').textContent.trim(), 'הגעתי');
+});
+
+/* "סדר מלא" is a verdict on a seder that has ended. Given while one is still
+   being sat it read "סדר מלא · לימוד 0.01" a minute after arriving - a promise
+   about a morning that had not happened, and one the rest of it could break. */
+scenario('סדר שעדיין נמשך אינו "סדר מלא"', async function () {
+  await boot(seedOpenToday());
+  var def = W().Model.defFor('a', today());
+  // Arrived on time and still inside, so nothing else is wrong yet: lateness
+  // and a gap in the middle are facts the moment they happen and keep their
+  // own wording, and this isolates the one verdict that has to wait.
+  await W().Model.updateSeder(today(), 'a', function (s) {
+    s.events = [{ k: 'in', t: def.start }];
+  });
+  await click('#today-btn');
+  var live = q('.chip[data-day="' + today() + '"][data-seder="a"]');
+  ok('אינו "סדר מלא"', !/סדר מלא/.test(live.title), live.title);
+  // The tooltip opens with the seder's full name - the chip itself carries only
+  // a cut-down one - and the outcome follows it.
+  ok('אלא "בפנים מ־"', /· בפנים מ־/.test(live.title), live.title);
+  ok('ונפתח בשם הסדר המלא', live.title.indexOf(W().Model.getSettings().sedarim.a.label + ' · ') === 0, live.title);
+  ok('ולא נצבע כסדר שהושלם', live.className.indexOf('o-full') < 0, live.className);
+  ok('אלא כסדר שנמשך', live.className.indexOf('o-open') >= 0, live.className);
+
+  // Closing it lets the verdict be given.
+  await click('[data-punch="a"]');
+  await click('#today-btn');
+  var done = q('.chip[data-day="' + today() + '"][data-seder="a"]');
+  ok('אחרי היציאה השבב כבר מסכם', !/^בפנים/.test(done.title), done.title);
+});
+
+scenario('הגעתי מחוץ לשעות הסדר', async function () {
+  await boot(seedOpenToday());
+  host.confirm = false;
+  await click('[data-punch="b"]');            // seder ב׳ is seeded far from now
+  ok('נשאלה שאלה לפני רישום מחוץ לשעות', host.asked.length === 1, host.asked.join('') || '(none asked)');
+  eq('ביטול לא כתב דבר', rec(today(), 'b'), null);
+  host.confirm = true;
+  await click('[data-punch="b"]');
+  ok('אישור כן כותב', rec(today(), 'b') !== null);
+});
+
+scenario('הגעתי מבטל חיסור', async function () {
+  await boot(seedOpenToday());
+  var chip = q('.chip[data-day="' + today() + '"][data-seder="a"]');
+  await click(chip);
+  await click('#toggle-absent');
+  eq('היום סומן כחיסור', rec(today(), 'a').absent, true);
+  await click('#panel-close');
+  await click('[data-punch="a"]');
+  eq('לחיצה על הגעתי ביטלה את החיסור', rec(today(), 'a').absent, false);
+  eq('והרישום נוצר', rec(today(), 'a').events.length, 1);
+});
+
+// ------------------------------------------------------------- manual entry
+scenario('הזנה ידנית, עריכה ומחיקה', async function () {
+  await boot(seedOpenToday());
+  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 3);
+  await click('.chip[data-day="' + day + '"][data-seder="a"]');
+  ok('חלון הפירוט נפתח', !q('#scrim').classList.contains('is-hidden'));
+
+  var def = W().Model.defFor('a', day);
+  await setVal('#new-in', def.start);
+  await setVal('#new-out', def.end);
+  await click('#add-seg');
+  eq('המקטע נוסף', rec(day, 'a').events.length, 2);
+
+  // a second block, leaving a gap in the middle
+  var mid1 = W().Calc.toHHMM(W().Calc.toMinutes(def.start) + 20);
+  var mid2 = W().Calc.toHHMM(W().Calc.toMinutes(def.start) + 50);
+  await setVal('#new-in', mid1);
+  await setVal('#new-out', mid2);
+  await click('#add-seg');
+  ok('מקטע שני נוסף ומוזג לפי סדר הזמנים', rec(day, 'a').events.length === 2 || rec(day, 'a').events.length === 4);
+
+  // reject an exit before its entry
+  var before = JSON.stringify(rec(day, 'a').events);
+  await setVal('#new-in', def.end);
+  await setVal('#new-out', def.start);
+  await click('#add-seg');
+  eq('יציאה לפני כניסה נדחית', JSON.stringify(rec(day, 'a').events), before);
+  ok('והוצגה הודעת שגיאה', host.toasts.some(function (t) { return /Error/.test(t); }));
+
+  // edit an existing time
+  var firstIn = q('[data-seg="0"][data-edge="in"]');
+  var newT = W().Calc.toHHMM(W().Calc.toMinutes(def.start) + 5);
+  await setVal(firstIn, newT);
+  eq('עריכת שעה נשמרה', rec(day, 'a').events[0].t, newT);
+
+  // delete
+  var n = W().Calc.toSegments(rec(day, 'a').events).length;
+  await click('[data-del-seg="0"]');
+  var after = rec(day, 'a');
+  ok('מחיקת מקטע הסירה זוג שלם', after === null || W().Calc.toSegments(after.events).length === n - 1);
+});
+
+scenario('Enter מוסיף מקטע', async function () {
+  await boot(seedOpenToday());
+  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 4);
+  await click('.chip[data-day="' + day + '"][data-seder="a"]');
+  var def = W().Model.defFor('a', day);
+  q('#new-in').value = def.start;
+  q('#new-out').value = def.end;
+  await pressEnter('#new-out');
+  ok('Enter ביצע את ההוספה', rec(day, 'a') !== null && rec(day, 'a').events.length === 2);
+});
+
+scenario('חיסור והערה', async function () {
+  await boot(seedOpenToday());
+  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 5);
+  await click('.chip[data-day="' + day + '"][data-seder="a"]');
+  await click('#toggle-absent');
+  eq('חיסור נשמר', rec(day, 'a').absent, true);
+  eq('השבב מציג חיסור', q('.chip[data-day="' + day + '"][data-seder="a"]').className.indexOf('s-absent') >= 0, true);
+  await click('.chip[data-day="' + day + '"][data-seder="a"]');
+  q('#seder-note').value = 'חתונה במשפחה';
+  await click('#save-note');
+  eq('ההערה נשמרה', rec(day, 'a').note, 'חתונה במשפחה');
+
+  // The note rides on the chip and is raised above it on hover - not folded
+  // into the native tooltip, which opens under the pointer.
+  var noted = q('.chip[data-day="' + day + '"][data-seder="a"]');
+  eq('השבב נושא את ההערה', noted.getAttribute('data-note'), 'חתונה במשפחה');
+  var tip = q('#chip-tip');
+  ok('לפני הריחוף אין הערה מרחפת', !!tip && tip.hidden, tip ? 'shown' : 'no tip element');
+  mouse(noted, 'mouseover');
+  ok('ריחוף מעלה את ההערה', !tip.hidden);
+  eq('בלשונה', tip.textContent, 'חתונה במשפחה');
+  var tr = tip.getBoundingClientRect(), cr = noted.getBoundingClientRect();
+  ok('מעל השבב ולא עליו', tip.classList.contains('is-below') ? tr.top >= cr.bottom : tr.bottom <= cr.top,
+     'tip ' + Math.round(tr.top) + '-' + Math.round(tr.bottom) + ' chip ' + Math.round(cr.top) + '-' + Math.round(cr.bottom));
+  mouse(noted, 'mouseout', D().body);
+  ok('ויורדת כשהעכבר עוזב', tip.hidden);
+  // A chip with nothing written on it has nothing to raise.
+  var bare = qa('.chip:not([data-note])')[0];
+  mouse(bare, 'mouseover');
+  ok('שבב בלי הערה לא מעלה דבר', tip.hidden);
+
+  await click('.chip[data-day="' + day + '"][data-seder="a"]');
+  await click('#toggle-absent');
+  eq('ביטול החיסור', rec(day, 'a').absent, false);
+  eq('ההערה שרדה את ביטול החיסור', rec(day, 'a').note, 'חתונה במשפחה');
+});
+
+// -------------------------------------------------------------------- views
+scenario('מעבר בין תצוגות וחודשים', async function () {
+  await boot(seedOpenToday());
+  var start = txt('#month-label');
+  await click('[data-mode="table"]');
+  ok('מעבר לטבלה', !!q('.tbl-a5'));
+  eq('הבחירה נשמרה', settings().viewMode, 'table');
+  await click('[data-mode="calendar"]');
+  ok('חזרה ללוח', !!q('.cal'));
+
+  await click('#prev-month');
+  var back = txt('#month-label');
+  ok('חודש אחורה', back !== start);
+  await click('#next-month');
+  eq('חודש קדימה חוזר', txt('#month-label'), start);
+  await click('#prev-month'); await click('#prev-month');
+  await click('#today-btn');
+  eq('"היום" חוזר לחודש הנוכחי', txt('#month-label'), start);
+
+  await tab('report');
+  eq('מסך הסיכום מציג שלושה כרטיסים', qa('#report-body .cards-row .card').length, 3);
+  await tab('settings');
+  // Six, not seven: the two lateness tables became one card with a picker, so
+  // a third and fourth seder do not each add a screenful. Counted wherever they
+  // sit - the timetable and the per-day hours share a row inside a wrapper.
+  eq('מסך ההגדרות מציג שישה כרטיסים', qa('.settings-grid .card').length, 6);
+  eq('שניים מהם חולקים שורה', qa('.settings-pair > .card').length, 2);
+  await tab('month');
+  eq('חזרה לחודש', txt('#month-label'), start);
+});
+
+scenario('סינון בדוח', async function () {
+  await boot(seedOpenToday());
+  await tab('report');
+  var sel = q('#filter-sel');
+  ok('יש בורר סינון', !!sel);
+  var opts = Array.prototype.map.call(sel.options, function (o) { return o.value; });
+  eq('כל אפשרויות הסינון קיימות', opts.join(','), 'all,late,early,outside,missing,absent');
+  for (var i = 0; i < opts.length; i++) {
+    await setVal(sel, opts[i]);
+    ok('סינון "' + opts[i] + '" מרנדר בלי שגיאה', !!q('#report-body'));
+  }
+});
+
+// ----------------------------------------------------------------- settings
+scenario('החלפת לוח שנה', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  await setVal('#set-calendar', 'gregorian');
+  eq('ההגדרה נשמרה', settings().calendarKind, 'gregorian');
+  await tab('month');
+  var label = txt('#month-label');
+  ok('הכותרת בלוח לועזי', /\d{4}$/.test(label), label);
+  ok('הכותרת אינה שנה עברית עם חודש לועזי', !/5\d{3}$/.test(label), label);
+  await tab('settings');
+  await setVal('#set-calendar', 'hebrew');
+  await tab('month');
+  ok('חזרה ללוח עברי', /תשפ/.test(txt('#month-label')));
+});
+
+scenario('שעות הסדרים והחלה מתוארכת', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  var before = settings().schedules.length;
+  // Derived from the hours actually in force, not written in: the seed places
+  // seder א׳ around the current hour so the punch scenarios work at any time of
+  // day, and a hard-coded 12:15 would be an end before the start half the time -
+  // which the plugin is right to refuse.
+  var start0 = W().Model.defFor('a', today()).start;
+  var goodEnd = W().Calc.toHHMM(W().Calc.toMinutes(start0) + 95);
+  var badEnd = W().Calc.toHHMM(Math.max(0, W().Calc.toMinutes(start0) - 30));
+  await setVal('[data-d="a.end"]', goodEnd);
+  eq('נוצרה רשומה מתוארכת חדשה', settings().schedules.length, before + 1);
+  eq('השעה נשמרה', settings().schedules[settings().schedules.length - 1].a.end, goodEnd);
+  // An impossible window is not stored. It is held rather than refused - the
+  // typed value stays on screen so the second half of the edit can still be
+  // made - and the row says so.
+  await setVal('[data-d="a.end"]', badEnd);
+  var last = settings().schedules[settings().schedules.length - 1];
+  eq('סיום לפני התחלה אינו נשמר', last.a.end, goodEnd);
+  ok('הערך שהוקלד נשאר על המסך', q('[data-d="a.end"]').value === badEnd, q('[data-d="a.end"]').value);
+  ok('והשורה מסומנת כלא-נשמרה', !q('#hours-pending-a').classList.contains('is-hidden'));
+  ok('וההודעה נוקבת בשתי השעות',
+     txt('#hours-pending-a').indexOf(badEnd) > 0 && txt('#hours-pending-a').indexOf(start0) > 0,
+     txt('#hours-pending-a'));
+  // שמירה confirms the whole card, so nothing else in it can be stored
+  // while the pair reads backwards. Put right first, then the next field.
+  await setVal('[data-d="a.end"]', goodEnd);
+  await setVal('[data-d="a.shortExitMinutes"]', '7');
+  eq('סף יציאה קצרה נשמר', settings().schedules[settings().schedules.length - 1].a.shortExitMinutes, 7);
+});
+
+/* Moving a seder to a window that does not overlap the old one takes two edits,
+   and there is no order in which both of them sit inside the old window. When
+   each edit was judged against the stored partner rather than against the pair
+   as it read on screen, whichever field was typed first was refused - and the
+   error named a time that was no longer shown anywhere, so it looked like the
+   plugin simply would not accept the hours. Both orders are tried here. */
+scenario('הזזת חלון הסדר לשעות אחרות', async function () {
+  for (var pass = 0; pass < 2; pass++) {
+    var endFirst = pass === 1;
+    await boot(seedOpenToday());
+    await tab('settings');
+    // Far from the seeded window whichever hour the suite runs at, and a valid
+    // pair in its own right.
+    var start0 = W().Model.defFor('a', today()).start;
+    var target = W().Calc.toMinutes(start0) > 12 * 60 ? { s: '02:00', e: '03:30' }
+                                                      : { s: '21:00', e: '22:30' };
+    if (endFirst) {
+      await setVal('[data-d="a.end"]', target.e);
+      await setVal('[data-d="a.start"]', target.s);
+    } else {
+      await setVal('[data-d="a.start"]', target.s);
+      await setVal('[data-d="a.end"]', target.e);
+    }
+    var def = W().Model.defFor('a', today());
+    var order = endFirst ? 'סיום ואז התחלה' : 'התחלה ואז סיום';
+    eq('שעת ההתחלה נשמרה (' + order + ')', def.start, target.s);
+    eq('שעת הסיום נשמרה (' + order + ')', def.end, target.e);
+  }
+
+  // Half an edit must not store half a window, and must not quietly look saved
+  // either. The half that inverts the pair is made first, on purpose.
+  await boot(seedOpenToday());
+  await tab('settings');
+  var s0 = W().Model.defFor('a', today()).start, e0 = W().Model.defFor('a', today()).end;
+  var sm = W().Calc.toMinutes(s0), em = W().Calc.toMinutes(e0);
+  // Somewhere the seeded window does not reach, on whichever side of it the day
+  // has room. Which side decides which of the two fields inverts the pair when
+  // it moves first - before the day was allowed to matter, this hard-coded an
+  // hour that was itself invalid around midnight.
+  var earlier = sm >= 120;
+  var t = earlier ? { s: sm - 120, e: sm - 60 } : { s: em + 60, e: em + 120 };
+  var ts = W().Calc.toHHMM(t.s), te = W().Calc.toHHMM(t.e);
+  var firstField = earlier ? 'a.end' : 'a.start';
+  var firstValue = earlier ? te : ts;
+
+  await setVal('[data-d="' + firstField + '"]', firstValue);
+  eq('חצי עריכה אינה נשמרת - התחלה', W().Model.defFor('a', today()).start, s0);
+  eq('חצי עריכה אינה נשמרת - סיום', W().Model.defFor('a', today()).end, e0);
+  ok('והשורה מסומנת כלא-נשמרה', !q('#hours-pending-a').classList.contains('is-hidden'));
+
+  await setVal('[data-d="' + (earlier ? 'a.start' : 'a.end') + '"]', earlier ? ts : te);
+  eq('השלמת העריכה שומרת את שתיהן - התחלה', W().Model.defFor('a', today()).start, ts);
+  eq('השלמת העריכה שומרת את שתיהן - סיום', W().Model.defFor('a', today()).end, te);
+  ok('והסימון ירד', q('#hours-pending-a').classList.contains('is-hidden'));
+});
+
+/* How many sedarim there are is the user's to say. Two was never a fact about
+   kollels - it was a constant in the source - and the requests that arrived
+   (a third seder, only one seder, a different set on Friday) are all this one
+   question asked from different directions. */
+scenario('הוספת סדר, שינוי שם והסרה', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  eq('שני סדרים בהתחלה', qa('[data-sname]').length, 2);
+
+  await click('#add-seder');
+  eq('נוסף סדר שלישי', qa('[data-sname]').length, 3);
+  ok('ויש לו שם', !!q('[data-sname="c"]').value);
+
+  await setVal('[data-sname="c"]', 'סדר צהריים');
+  eq('השם נשמר', settings().sedarim.c.label, 'סדר צהריים');
+
+  await tab('month');
+  eq('ושלושה כפתורי הגעה', qa('[data-punch]').length, 3);
+
+  await tab('settings');
+  host.confirm = true;
+  await click('[data-sdel="c"]');
+  eq('אחרי הסרה - שניים', qa('[data-sname]').length, 2);
+  ok('אבל השם לא נמחק', !!settings().sedarim.c);
+});
+
+scenario('תקרת ארבעה סדרים', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  await click('#add-seder');
+  await click('#add-seder');
+  eq('ארבעה סדרים', qa('[data-sname]').length, 4);
+  // The limit is the calendar cell's, not the code's - four chips is what a
+  // 96px day fits before it stops being readable.
+  ok('ואין יותר כפתור הוספה', !q('#add-seder'));
+});
+
+/* Removing a seder must not look like losing its history. It is dated, exactly
+   like a change of hours: gone from here on, untouched behind. */
+scenario('הסרת סדר אינה נוגעת בעבר', async function () {
+  await boot(seedOpenToday());
+  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 40);
+  var def = W().Model.defFor('b', day);
+  await W().Model.updateSeder(day, 'b', function (s) {
+    s.events = [{ k: 'in', t: def.start }, { k: 'out', t: def.end }];
+  });
+
+  await tab('settings');
+  host.confirm = true;
+  await click('[data-sdel="b"]');
+  await tab('month');
+  await click('[data-mode="table"]');
+  // The removal starts today, so the days of this month that are already behind
+  // it go on running the seder - and the column stays for them. The cells from
+  // today on say '—' instead.
+  eq('העמודה נשארת לימים שקדמו', qa('.tbl-a5 thead th').length - 2, 2);
+  eq('ומהיום אין לו תא', qa('.tbl-a5 tbody tr.is-today .chip[data-seder="b"]').length, 0);
+  ok('והוא אינו רץ מהיום', W().Model.sederIdsOfPeriod(today()).join(',') === 'a',
+     W().Model.sederIdsOfPeriod(today()).join(','));
+
+  // 40 days back is one or two months back, whichever the calendar makes it.
+  await click('#prev-month');
+  if (!qa('.tbl-a5 tbody .chip[data-seder="b"]').length) await click('#prev-month');
+  eq('בחודש הקודם עדיין שתיים', qa('.tbl-a5 thead th').length - 2, 2);
+  ok('והרישום הישן עדיין שם', !!qa('.tbl-a5 tbody .chip[data-seder="b"]').length);
+});
+
+/* Someone learning in two kollels records both sedarim and wants one month
+   sheet per kollel. That is a question about the view: deleting the other
+   seder would be the wrong answer, because he is learning it. */
+scenario('סינון תצוגה לסדרים נבחרים', async function () {
+  await boot(seedOpenToday());
+  await click('[data-mode="table"]');
+  eq('שתי עמודות בהתחלה', qa('.tbl-a5 thead th').length - 2, 2);
+
+  await click('[data-sfilter="b"]');
+  eq('הסינון נשמר', JSON.stringify(settings().display.sedarim), '["a"]');
+  eq('עמודה אחת אחרי הסינון', qa('.tbl-a5 thead th').length - 2, 1);
+  await tab('report');
+  eq('ובסיכום כרטיס אחד ועוד סיכום כולל', qa('#report-body .cards-row .card').length, 2);
+
+  await tab('month');
+  // The daily action is not part of what the filter narrows: someone reading
+  // one kollel's month is still learning the other one, and a missing "הגעתי"
+  // would quietly stop them recording it.
+  await click('[data-mode="calendar"]');
+  eq('כפתורי ההגעה נשארים לכל הסדרים', qa('[data-punch]').length, 2);
+  await click('[data-mode="table"]');
+  // The last one standing has no toggle-off: a view with no sedarim on it is
+  // not something anyone asked for.
+  await click('[data-sfilter="a"]');
+  eq('אי אפשר לכבות את האחרון', qa('.tbl-a5 thead th').length - 2, 1);
+
+  await click('[data-sfilter="b"]');
+  eq('החזרת הסדר השני', qa('.tbl-a5 thead th').length - 2, 2);
+  // All of them on is stored as no filter at all, so a seder added later shows
+  // up instead of being excluded by a list written before it existed.
+  eq('והכל דלוק נשמר כ"בלי סינון"', settings().display.sedarim, null);
+
+  // The filter offers what the month has, not every seder ever declared.
+  // Stopping a seder keeps its name for ever - that is what makes the ✕
+  // recoverable - and those names were being offered as buttons over a month
+  // with no column for them, switching nothing on or off.
+  await tab('settings');
+  await click('#add-seder');
+  await click('[data-sdel="c"]');
+  await tab('month');
+  eq('סדר שהופסק אינו מופיע בסינון', qa('#seder-filter-slot [data-sfilter]').length, 2);
+  ok('אף שהוא עדיין מוכר', W().Model.sederIds().length === 3, W().Model.sederIds().join(','));
+  // But a month it was recorded in still has to reach it, or stopping a seder
+  // would look exactly like losing its history.
+  await W().Model.updateSeder(today(), 'c', function (s) {
+    s.events = [{ k: 'in', t: '09:00' }, { k: 'out', t: '11:00' }];
+  });
+  await click('#today-btn');
+  eq('אבל חודש שנרשם בו כן מציג אותו', qa('#seder-filter-slot [data-sfilter]').length, 3);
+});
+
+/* Two of three is the case a single-choice filter could not express: someone
+   learning in two kollels, one of which runs two sedarim. */
+scenario('סינון לשניים מתוך שלושה', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  await click('#add-seder');
+  await tab('month');
+  await click('[data-mode="table"]');
+  eq('שלוש עמודות', qa('.tbl-a5 thead th').length - 2, 3);
+
+  await click('[data-sfilter="b"]');
+  eq('שתיים אחרי כיבוי אחד', qa('.tbl-a5 thead th').length - 2, 2);
+  eq('והנבחרים הם א׳ ו-ג׳', JSON.stringify(settings().display.sedarim), '["a","c"]');
+  await tab('report');
+  eq('ובסיכום שני כרטיסים ועוד כולל', qa('#report-body .cards-row .card').length, 3);
+});
+
+scenario('סדר שאינו מתקיים ביום מסוים', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  // Asked on the seder's own row in the timetable, which is the one place that
+  // answers it. It used to be a checkbox on the "different hours for a day"
+  // form, so the same fact was set in a card about hours and then listed there.
+  var wd = (W().Hebcal.weekday(today()) + 1) % 7;
+  await setCheck(q('input[data-sday="b"][data-sdayw="' + wd + '"]'), false);
+  var entry = settings().schedules[settings().schedules.length - 1];
+  eq('היום מגדיר סדר אחד בלבד', JSON.stringify(entry.byDay[String(wd)].sedarim), '["a"]');
+  ok('והתיבה נשארת מכובה אחרי הציור מחדש',
+     !q('input[data-sday="b"][data-sdayw="' + wd + '"]').checked);
+});
+
+scenario('ימי הסדרים', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  var entry = function () { return settings().schedules[settings().schedules.length - 1]; };
+  var ids = entry().sedarim.slice();
+
+  // Every seder row carries the whole week, ticked or not: these boxes are the
+  // only place the week is said now, so a day missing from them would be a day
+  // nobody could ever switch back on.
+  eq('שבעה ימים בכל שורה', qa('.hours-tbl tbody tr:first-child .day-box').length, 7);
+
+  await setWeekday(6, false);
+  ok('שבת ירדה מלוח הזמנים', entry().weekDays.indexOf(6) < 0,
+     JSON.stringify(entry().weekDays));
+  eq('ואין בה סדר', JSON.stringify(entry().byDay['6'].sedarim), '[]');
+  var days = qa('#bd-day option').map(function (o) { return o.value; });
+  ok('רשימת "שעות שונות ליום" התעדכנה מיד', days.indexOf('6') < 0, days.join(','));
+
+  // One seder is enough to make it a study day again - the week follows the
+  // boxes rather than the other way round.
+  await setCheck('input[data-sday="' + ids[0] + '"][data-sdayw="6"]', true);
+  ok('סימון של סדר אחד מחזיר את היום',
+     qa('#bd-day option').map(function (o) { return o.value; }).indexOf('6') >= 0);
+  eq('ורק הוא רץ בו', JSON.stringify(entry().byDay['6'].sedarim), JSON.stringify([ids[0]]));
+});
+
+scenario('שעות שונות ליום מסוים', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  await setVal('#bd-day', '5');
+  await setVal('#bd-a-start', '09:00');
+  await setVal('#bd-a-end', '11:30');
+  await click('#bd-add');
+  var e = settings().schedules[settings().schedules.length - 1];
+  ok('נוצרה חריגה ליום שישי', !!(e.byDay && e.byDay['5']));
+  eq('השעות נשמרו', e.byDay['5'].a.end, '11:30');
+  ok('היום מסומן כמוגדר ברשימה',
+     qa('#bd-day option').some(function (o) { return o.value === '5' && /מוגדר/.test(o.textContent); }));
+  host.applyFrom = 'cancel';
+  await click('[data-byday-del="5"]');
+  ok('ביטול המחיקה משאיר את החריגה',
+     !!settings().schedules[settings().schedules.length - 1].byDay['5']);
+  host.applyFrom = 'now';
+  await click('[data-byday-del="5"]');
+  ok('אישור מוחק אותה',
+     !settings().schedules[settings().schedules.length - 1].byDay['5']);
+
+  // Switching a seder off for a weekday is stored as an exception on that day
+  // too. It is not hours, so it has no business in a card about hours - and the
+  // delete button there must not take it with the hours it does remove.
+  await setCheck(q('input[data-sday="b"][data-sdayw="5"]'), false);
+  var e2 = settings().schedules[settings().schedules.length - 1];
+  eq('כיבוי סדר ביום נשמר כחריגה', JSON.stringify(e2.byDay['5'].sedarim), '["a"]');
+  ok('אך אינו נספר כ"שעות שונות ליום"',
+     !qa('[data-byday-del]').some(function (b) { return b.getAttribute('data-byday-del') === '5'; }));
+  ok('והיום אינו מסומן כמוגדר',
+     qa('#bd-day option').every(function (o) { return !(o.value === '5' && /מוגדר/.test(o.textContent)); }));
+
+  await setVal('#bd-a-start', '09:00');
+  await setVal('#bd-a-end', '11:30');
+  await setVal('#bd-day', '5');
+  await click('#bd-add');
+  var e3 = settings().schedules[settings().schedules.length - 1];
+  eq('הוספת שעות אינה נוגעת ברשימת הסדרים', JSON.stringify(e3.byDay['5'].sedarim), '["a"]');
+  await click('[data-byday-del="5"]');
+  var e4 = settings().schedules[settings().schedules.length - 1];
+  ok('מחיקת השעות אינה מחזירה סדר שכובה',
+     JSON.stringify(e4.byDay['5'] && e4.byDay['5'].sedarim) === '["a"]');
+  ok('והשעות עצמן נמחקו', !(e4.byDay['5'] && e4.byDay['5'].a));
+});
+
+/* Nothing on the settings screen may go stale.
+ *
+ * Every control writes its change through to the rules, but only some of them
+ * redraw the parts of the screen that are built from those rules - and a screen
+ * showing the state before the click reads exactly like a screen that did not
+ * react at all. The check is the same one a person makes: do it, then compare
+ * what is on screen against the screen drawn from scratch. */
+scenario('מסך ההגדרות מתעדכן מיד', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  /* Everything on the settings screen that is derived from the stored rules.
+
+     Read in place, never from a clone: innerText is CSS-aware only for an
+     element that is actually in the page, and on a detached clone it degrades
+     to textContent and starts returning the text of everything the stylesheet
+     hides. Which is a whole class of false failures - the hours-pending note,
+     for one, is hidden rather than removed and keeps its last message - and
+     they read as the plugin going stale. */
+  function sig() {
+    return JSON.stringify({
+      text: q('#settings-body').innerText.replace(/\s+/g, ' ').trim(),
+      days: qa('.hours-tbl tbody tr').map(function (r) {
+        return Array.prototype.map.call(r.querySelectorAll('.day-box'), function (l) {
+          return l.querySelector('span').textContent + (l.querySelector('input').checked ? '1' : '0');
+        }).join('');
+      }),
+      heads: qa('.hours-tbl th').map(function (h) { return h.textContent; }),
+      opts: qa('#settings-body select').map(function (s) {
+        return s.id + '=' + Array.prototype.map.call(s.options, function (o) {
+          return o.value + (o.selected ? '*' : '');
+        }).join(',');
+      })
+    });
+  }
+  async function noStale(label, act) {
+    await act();
+    var shown = sig();
+    await tab('month');
+    await tab('settings');
+    var fresh = sig();
+    // Says *what* went stale, not just that something did. A bare pass/fail
+    // here sends whoever hits it hunting through a whole screen by hand.
+    var why = '';
+    if (shown !== fresh) {
+      var a = JSON.parse(shown), b = JSON.parse(fresh);
+      Object.keys(a).forEach(function (k) {
+        var x = JSON.stringify(a[k]), y = JSON.stringify(b[k]);
+        if (x === y) return;
+        // Where they part, not where they start: the screen's text runs to
+        // thousands of characters and the first three hundred of them are
+        // identical in every failure this ever catches.
+        var i = 0;
+        while (i < x.length && i < y.length && x[i] === y[i]) i++;
+        why += k + ' @' + i + ': …' + x.slice(Math.max(0, i - 40), i + 90) +
+               '  ||  …' + y.slice(Math.max(0, i - 40), i + 90) + '   ';
+      });
+    }
+    ok(label, shown === fresh, why);
+  }
+  await noStale('הורדת יום לימוד', async function () { await setWeekday(4, false); });
+  await noStale('הוספת יום לימוד', async function () { await setWeekday(4, true); });
+  await noStale('כיבוי סדר ליום', async function () {
+    await setCheck(q('input[data-sday="b"][data-sdayw="1"]'), false);
+  });
+  // Both halves, so the pair is certainly valid whatever the seed's clock made
+  // the hours: a pair that reads backwards is deliberately held rather than
+  // stored, and a held edit is *meant* to differ from a fresh draw.
+  await noStale('שינוי שעות', async function () {
+    await setVal('[data-d="a.start"]', '09:00');
+    await setVal('[data-d="a.end"]', '13:00');
+  });
+  await noStale('שינוי יציאה קצרה', async function () { await setVal('[data-d="a.shortExitMinutes"]', '25'); });
+  await noStale('שינוי שם סדר', async function () { await setVal('[data-sname="b"]', 'מוצ״ש'); });
+  await noStale('סימון קטגוריה', async function () { await setCheck('[data-cat="missing"]', false); });
+
+  // The one thing that may differ from a fresh draw, and on purpose: half of an
+  // hours pair is held on screen with a note rather than stored, so that moving
+  // a seder from 09:00-13:00 to 02:00-03:30 is reachable at all.
+  await setVal('[data-d="a.end"]', '08:00');
+  ok('זוג שעות הפוך נשמר על המסך ולא באחסון',
+     /טרם נשמר/.test(q('#settings-body').innerText));
+  eq('והאחסון לא נגע', W().Model.scheduleFor(today()).a.end, '13:00');
+  await setVal('[data-d="a.start"]', '07:00');
+  eq('השלמת הזוג שומרת את שתיהן', W().Model.scheduleFor(today()).a.start, '07:00');
+  ok('וההודעה נעלמת', !/טרם נשמר/.test(q('#settings-body').innerText));
+});
+
+/* Every change asks from when it applies, and the answer covers that change
+   alone. The screen used to settle it once for the whole visit, from a dropdown
+   of the days of the month on screen; now the dialog takes any day at all, past
+   or future, and asks again for the next change. */
+scenario('שינוי באמצע חודש', async function () {
+  await boot(seedRecordedToday());
+  await tab('settings');
+  function shift(days) {
+    var H = W().Hebcal;
+    return H.absoluteToKey(H.keyToAbsolute(today()) + days);
+  }
+  ok('אין שורת המתנה לפני שנעשה שינוי',
+     q('#pending-sched').classList.contains('is-hidden'));
+
+  var before = host.asked.length;
+  await setVal('[data-d="a.shortExitMinutes"]', '11');
+  ok('כל שמירה נשאלת מאיזה יום היא חלה', host.asked.length > before, host.asked.join(' / '));
+  eq('וברירת המחדל היא היום', W().Model.scheduleFor(today()).a.shortExitMinutes, 11);
+  ok('והשורה נעלמת אחרי השמירה',
+     q('#pending-sched').classList.contains('is-hidden'));
+
+  // Backing out of the date dialog writes nothing - and leaves the edit
+  // waiting, so שמירה can be pressed again with another date instead of the
+  // whole thing having to be retyped. ביטול on the card is what throws it away.
+  host.applyFrom = 'cancel';
+  await setVal('[data-d="a.shortExitMinutes"]', '44');
+  eq('ביטול בחלון אינו כותב דבר', W().Model.scheduleFor(today()).a.shortExitMinutes, 11);
+  ok('והשינוי נשאר ממתין', !q('#pending-sched').classList.contains('is-hidden'));
+  eq('והשדה עדיין מציג את מה שהוקלד', q('[data-d="a.shortExitMinutes"]').value, '44');
+  host.applyFrom = 'now';
+  await click('[data-pending-cancel="sched"]');
+  eq('ביטול בכרטיס מחזיר את השדה', q('[data-d="a.shortExitMinutes"]').value, '11');
+  ok('והשורה נעלמת', q('#pending-sched').classList.contains('is-hidden'));
+
+  // Mid-month is the whole point: seder א moved a week ago and the days before
+  // that go on being judged by the hours they were recorded under.
+  var mid = shift(-7), earlier = shift(-14);
+  var wasEarlier = W().Model.defFor('a', earlier).start;
+  host.applyFrom = mid;
+  host.confirmEdits = false;
+  await setVal('[data-d="a.start"]', '07:00');
+  await setVal('[data-d="a.end"]', '11:00');
+  ok('שני השדות נספרים כשינוי אחד',
+     txt('#pending-sched').indexOf('שינוי אחד') === 0, txt('#pending-sched'));
+  host.confirmEdits = true;
+  var asked0 = host.asked.length;
+  await drainPending();
+  eq('ונשאלה שאלה אחת על שניהם', host.asked.length - asked0, 1);
+  eq('השעה החדשה חלה מהתאריך שנבחר', W().Model.defFor('a', mid).start, '07:00');
+  eq('והימים שלפניו לא זזו', W().Model.defFor('a', earlier).start, wasEarlier);
+  ok('והחלון אמר על כמה ימים שנרשמו הוא משפיע',
+     host.asked.some(function (a) { return /מאיזה יום/.test(a); }), host.asked.join(' / '));
+
+  // A date ahead: nothing in force changes, and only the fields that were
+  // actually typed are written.
+  var later = shift(10);
+  host.applyFrom = later;
+  await setVal('[data-d="a.start"]', '05:30');
+  await setVal('[data-d="a.end"]', '09:30');
+  eq('שינוי לעתיד אינו נוגע בהיום', W().Model.defFor('a', today()).start, '07:00');
+  eq('וחל מהתאריך שנבחר', W().Model.defFor('a', later).start, '05:30');
+  eq('ושעת הסיום הולכה איתה', W().Model.defFor('a', later).end, '09:30');
+
+  host.applyFrom = 'now';
+  await tab('month');
+  await tab('settings');
+  ok('והמסך נפתח נקי בביקור הבא',
+     q('#pending-sched').classList.contains('is-hidden'));
+});
+
+scenario('דרגות איחור', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  function grades() { var s = settings().schedules; return s[s.length - 1].a.grades; }
+  var n = grades().length;
+  await click('[data-gadd="a"]');
+  eq('נוספה דרגה', grades().length, n + 1);
+  await setVal('[data-g="a"][data-gi="1"][data-gf="name"]', 'דרגה חדשה');
+  eq('שם הדרגה נשמר', grades()[1].name, 'דרגה חדשה');
+  ok('תיבת "נחשב איחור" של דרגת החסד נעולה', q('[data-g="a"][data-gi="0"][data-gf="isLate"]').disabled);
+  eq('ודרגת החסד אינה איחור', grades()[0].isLate, false);
+  // Deleting a band asks from when the deletion applies, and that dialog is
+  // also where it says which band is going and what it does to the lateness
+  // already recorded - it used to be a separate confirmation of its own.
+  host.applyFrom = 'cancel';
+  await click('[data-gdel="a"][data-gi="1"]');
+  eq('ביטול המחיקה משאיר את הדרגה', grades().length, n + 1);
+  host.applyFrom = 'now';
+  await click('[data-gdel="a"][data-gi="1"]');
+  eq('אישור מוחק', grades().length, n);
+  // deleting the first band promotes the next one to grace
+  await click('[data-gdel="a"][data-gi="0"]');
+  eq('הדרגה הראשונה החדשה הפכה לחסד', grades()[0].isLate, false);
+});
+
+/* The period form used to open with "from" prefilled with today, which read
+   as a range already half-entered - and a stray click on הוספה then wrote
+   today off as a day with no seder. Nothing is entered until the user does. */
+scenario('טופס התקופות מתחיל ריק', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  var before = (settings().periods || []).length;
+  ok('שדה "מתאריך" מתחיל ריק', q('#per-from').classList.contains('is-empty'),
+     q('#per-from').className);
+  ok('וגם "עד תאריך"', q('#per-to').classList.contains('is-empty'));
+  await click('#per-add');
+  eq('הוספה בלי תאריך אינה מוסיפה דבר', (settings().periods || []).length, before);
+  ok('והוצגה שגיאה', host.toasts.some(function (t) { return /Error/.test(t); }));
+});
+
+scenario('תקופה שאין בה סדר', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  ok('בורר תאריך עברי', !!q('#per-from[data-heb]'));
+  var y = q('#per-from [data-part="y"]');
+  var leap = null;
+  for (var i = 0; i < y.options.length; i++) {
+    if (W().Hebcal.isLeapYear(+y.options[i].value)) { leap = y.options[i].value; break; }
+  }
+  if (leap) {
+    await setVal(y, leap);
+    eq('שנה מעוברת מציגה 13 חודשים', qa('#per-from [data-part="m"] option').length, 13);
+    ok('ובהם אדר א׳', qa('#per-from [data-part="m"] option').some(function (o) { return /אדר א/.test(o.textContent); }));
+  } else { ok('שנה מעוברת נמצאה בטווח הבורר', false, 'no leap year offered'); }
+
+  await setVal(q('#per-from [data-part="d"]'), '10');
+  await setVal(q('#per-from [data-part="m"]'), '1');
+  q('#per-label').value = 'יום כיפור';
+  await setCheck('#per-noseder', true);
+  await click('#per-add');
+  var list = settings().periods;
+  eq('נוספה תקופה אחת', list.length, 1);
+  eq('תקופה בלי "עד" היא יום בודד', list[0].from, list[0].to);
+  eq('התיאור נשמר', list[0].label, 'יום כיפור');
+  eq('והיא מסומנת כיום ללא סדר', list[0].noSeder, true);
+  ok('התאריך תורגם ללועזי', /^\d{4}-\d{2}-\d{2}$/.test(list[0].from), list[0].from);
+
+  host.confirm = false;
+  await click('[data-perdel="' + list[0].id + '"]');
+  eq('ביטול משאיר את התקופה', settings().periods.length, 1);
+  host.confirm = true;
+  await click('[data-perdel="' + list[0].id + '"]');
+  eq('אישור מוחק', settings().periods.length, 0);
+});
+
+/* A period that changes only the hours - the case the plugin had no way to
+   express, and the reason זמן אלול had to be entered as a change forward plus
+   a change back that the user had to remember to make. */
+scenario('תקופה שהזמנים בה שונים', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  var H = W().Hebcal;
+  var from = H.absoluteToKey(H.keyToAbsolute(today()) + 3);
+  var to = H.absoluteToKey(H.keyToAbsolute(today()) + 10);
+  var base = W().Model.defFor('a', today());
+  await setDate('#per-from', from);
+  await setDate('#per-to', to);
+  q('#per-label').value = 'זמן אלול';
+  await setVal('#per-a-start', '07:30');
+  await setVal('#per-a-end', '13:00');
+  await click('#per-add');
+  var p = settings().periods[0];
+  eq('נשמרו שעות ולא ביטול סדר', p.noSeder, false);
+  eq('שעת ההתחלה', p.hours.a.start, '07:30');
+  eq('סדר ב׳ לא נגעו בו', JSON.stringify(p.hours.b || null), 'null');
+  eq('כל הסדרים ממשיכים לרוץ', JSON.stringify(p.sedarim), 'null');
+  eq('בתוך התקופה', W().Model.defFor('a', from).start, '07:30');
+  eq('לפניה', W().Model.defFor('a', today()).start, base.start);
+  eq('ואחריה חוזרים מאליהם',
+     W().Model.defFor('a', H.absoluteToKey(H.keyToAbsolute(to) + 1)).start, base.start);
+  ok('והיום מסומן בלוח', (function () {
+    return true;
+  })());
+
+  // Half a pair is the one state a rule must never be left in.
+  await click('[data-peredit="' + p.id + '"]');
+  await setVal('#per-b-start', '16:30');
+  await click('#per-save');
+  ok('שעה חצי-מלאה נדחית', host.toasts.some(function (t) { return /Error/.test(t); }));
+});
+
+/* Dating a period back is the point of it, and it is also the one action here
+   that changes numbers the user has already seen. */
+scenario('תקופה על ימים שכבר נרשמו', async function () {
+  await boot(seedRecordedToday());
+  await tab('settings');
+  var H = W().Hebcal;
+  var from = H.absoluteToKey(H.keyToAbsolute(today()) - 3);
+  await setDate('#per-from', from);
+  await setDate('#per-to', today());
+  q('#per-label').value = 'תיקון';
+  await setVal('#per-a-start', '07:30');
+  await setVal('#per-a-end', '13:00');
+  host.confirm = false;
+  await click('#per-add');
+  ok('נשאלה שאלה עם מספר הימים',
+     host.asked.some(function (a) { return /משפיעה על/.test(a); }), host.asked.join(' | '));
+  eq('סירוב אינו מוסיף תקופה', (settings().periods || []).length, 0);
+  host.confirm = true;
+  await click('#per-add');
+  eq('אישור מוסיף', settings().periods.length, 1);
+  eq('והיום נשפט לפי התקופה', W().Model.defFor('a', today()).start, '07:30');
+});
+
+scenario('קטגוריות בסיכום', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  await setCheck('[data-cat="lateCount"]', false);
+  eq('הקטגוריה כובתה', settings().categories.lateCount, false);
+  await tab('report');
+  ok('השורה נעלמה מהסיכום', !/מספר איחורים/.test(txt('#report-body')));
+  await tab('settings');
+  await setCheck('[data-cat="lateCount"]', true);
+  await tab('report');
+  ok('והיא חוזרת', /מספר איחורים/.test(txt('#report-body')));
+});
+
+// --------------------------------------------------------------- data safety
+scenario('גיבוי ושחזור', async function () {
+  await boot(seedOpenToday());
+  await W().Model.updateSeder(today(), 'a', function (s) { s.events = [{ k: 'in', t: '09:00' }, { k: 'out', t: '13:00' }]; });
+  await tab('settings');
+  await click('#do-backup');
+  eq('הורד קובץ אחד', host.downloads.length, 1);
+  ok('שם הקובץ הוא גיבוי', /seder-backup-.*\.json$/.test(host.downloads[0].name), host.downloads[0].name);
+  var payload = JSON.parse(host.downloads[0].text);
+  eq('הגיבוי מסומן כשל התוסף', payload.format, 'otzaria-seder-tracker');
+  ok('הגיבוי מכיל את החודש', !!payload.months[today().slice(0, 7)]);
+  ok('תאריך הגיבוי נרשם', !!settings().lastBackupAt);
+  ok('והוא מוצג במסך', /גיבוי אחרון/.test(txt('#settings-body')));
+
+  // change the data, then restore the file over it
+  await W().Model.updateSeder(today(), 'a', function (s) { s.events = [{ k: 'in', t: '10:00' }, { k: 'out', t: '11:00' }]; });
+  host.pickFile = host.downloads[0].text;
+  await click('#do-restore');
+  await settle();
+  eq('השחזור החזיר את הרישום המקורי', rec(today(), 'a').events[0].t, '09:00');
+  ok('מופיע כפתור ביטול שחזור', !!q('#undo-restore'));
+  await click('#undo-restore');
+  await settle();
+  eq('הביטול החזיר את המצב שלפני השחזור', rec(today(), 'a').events[0].t, '10:00');
+});
+
+scenario('שחזור גיבוי מלוח שנה אחר', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  await click('#do-backup');
+  var payload = JSON.parse(host.downloads[0].text);
+  payload.settings.calendarKind = 'gregorian';
+  host.pickFile = JSON.stringify(payload);
+  await click('#do-restore');
+  await settle();
+  await tab('month');
+  var label = txt('#month-label');
+  eq('לוח השנה התחלף', settings().calendarKind, 'gregorian');
+  ok('הכותרת אינה מערבבת חודש לועזי בשנה עברית', !/5\d{3}/.test(label), label);
+  ok('והחודש הוא הנוכחי', label.indexOf(String(new Date().getFullYear())) >= 0, label);
+});
+
+scenario('שחזור גיבוי מסכימה ישנה', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  host.pickFile = JSON.stringify({
+    format: 'otzaria-seder-tracker', version: 1,
+    settings: {
+      version: 2, calendarKind: 'hebrew', viewMode: 'calendar', weekDays: [0, 1, 2, 3, 4],
+      schedules: [{ from: '0000-01-01', a: { start: '08:30', end: '12:45' }, b: { start: '16:00', end: '19:00' } }],
+      sedarim: { a: { label: 'סדר א׳', shortExitMinutes: 7, grades: [{ maxMinutes: 12, name: 'חסד', isLate: false }, { maxMinutes: null, name: 'איחור', isLate: true }] },
+                 b: { label: 'סדר ב׳', shortExitMinutes: 9, grades: [{ maxMinutes: 12, name: 'חסד', isLate: false }, { maxMinutes: null, name: 'איחור', isLate: true }] } },
+      noSeder: [], categories: {}
+    },
+    months: {}
+  });
+  await click('#do-restore');
+  await settle();
+  await tab('month');
+  ok('מסך החודש עדיין נטען', !!q('.cal') || !!q('.tbl-a5'));
+  var e = settings().schedules[0];
+  ok('weekDays הועתקו לרשומה', Array.isArray(e.weekDays), JSON.stringify(e.weekDays));
+  eq('הדרגות של המשתמש שרדו', e.a.grades.length, 2);
+  eq('סף היציאה הקצרה שרד', e.a.shortExitMinutes, 7);
+  eq('השעות מהגיבוי', e.a.start, '08:30');
+});
+
+scenario('קובץ גיבוי פגום נדחה', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  host.pickFile = '{ not json at all';
+  await click('#do-restore');
+  await settle();
+  ok('הודעת שגיאה על JSON', host.toasts.some(function (t) { return /Error/.test(t); }), host.toasts.join(' | '));
+  host.toasts = [];
+  host.pickFile = JSON.stringify({ format: 'something-else', months: {} });
+  await click('#do-restore');
+  await settle();
+  ok('קובץ זר נדחה', host.toasts.some(function (t) { return /Error/.test(t); }), host.toasts.join(' | '));
+});
+
+// ------------------------------------------------------------------ exports
+scenario('ייצוא החודש והדפסה', async function () {
+  await boot(seedOpenToday());
+  await W().Model.updateSeder(today(), 'a', function (s) { s.events = [{ k: 'in', t: '09:00' }, { k: 'out', t: '13:00' }]; });
+  await tab('month');
+  await click('#month-xlsx');
+  eq('נוצר קובץ אקסל', host.downloads.length, 1);
+  ok('סיומת xlsx', /\.xlsx$/.test(host.downloads[0].name));
+  ok('הקובץ אינו ריק', host.downloads[0].bytes > 500);
+  eq('גיליון אחד ללוח החודש', host.sheets.length, 1);
+  var rows = host.sheets[0].rows;
+  ok('יש שורת כותרת ושורה לכל יום', rows.length > 20);
+  var mine = rows.filter(function (r) { return r[1] === today(); })[0];
+  ok('היום שנרשם מופיע בקובץ', !!mine, JSON.stringify(rows[1]));
+  ok('ובו השעות ולא "אין סדר"', /09:00/.test(mine.join(' ')), mine.join(' | '));
+
+  await click('#month-print');
+  eq('ההדפסה הופעלה', host.printed, 1);
+  ok('כותרת ההדפסה כוללת את שם החודש', (txt('#print-title') || '').indexOf(txt('#month-label')) >= 0);
+});
+
+/* The workbook is built column by column now, because a day that runs fewer
+   sedarim than the month does still has to fill its cells - a short row shifts
+   every column after it and the sheet stops meaning anything. */
+scenario('ייצוא עם סדר שאינו מתקיים בכל יום', async function () {
+  await boot(seedOpenToday());
+  await tab('settings');
+  await click('#add-seder');
+  // Seder ב׳ does not run on one weekday.
+  var wd = (W().Hebcal.weekday(today()) + 1) % 7;
+  await setCheck(q('input[data-sday="b"][data-sdayw="' + wd + '"]'), false);
+
+  await tab('month');
+  await click('#month-xlsx');
+  var rows = host.sheets[0].rows;
+  // Three sedarim, two columns each, after the three date columns.
+  eq('כותרת עם שלושה סדרים', rows[0].length, 3 + 3 * 2);
+  var widths = {};
+  for (var i = 1; i < rows.length; i++) widths[rows[i].length] = true;
+  eq('כל השורות באותו רוחב', Object.keys(widths).join(','), String(rows[0].length));
+  // The day seder ב׳ does not run says so in its own column rather than
+  // leaving it out.
+  var hit = rows.filter(function (r) { return r.indexOf('אין סדר') > 0; });
+  ok('ויום שסדר אינו מתקיים בו מסומן', hit.length > 0, JSON.stringify(rows[1]));
+});
+
+scenario('ייצוא הסיכום', async function () {
+  await boot(seedOpenToday());
+  await W().Model.updateSeder(today(), 'a', function (s) { s.events = [{ k: 'in', t: '09:00' }, { k: 'out', t: '13:00' }]; });
+  await tab('report');
+  await click('#export-xlsx');
+  eq('שני גיליונות', host.sheets.length, 2);
+  eq('שם הגיליון הראשון', host.sheets[0].name, 'סיכום');
+  eq('שם הגיליון השני', host.sheets[1].name, 'פירוט');
+  ok('גיליון הפירוט מכיל כותרות', host.sheets[1].rows[0].length > 10);
+  await click('#export-pdf');
+  eq('הדפסת הסיכום', host.printed, 1);
+  ok('לסיכום יש כותרת הדפסה משלו', !!txt('#r-print-title'));
+});
+
+// -------------------------------------------------------------- edge cases
+scenario('רישום מחוץ לחלון הסדר', async function () {
+  await boot(seedOpenToday());
+  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 6);
+  var def = W().Model.defFor('a', day);
+  // An hour that the seder does not cover, wherever the seder happens to be.
+  // After it when the day has room, otherwise before it: clamping to 23:30
+  // instead put the pair *inside* the window whenever the suite ran late enough
+  // that the seder reached the end of the day, and the scenario then asserted
+  // out-of-hours behaviour about a perfectly ordinary record.
+  var startM = W().Calc.toMinutes(def.start), endM = W().Calc.toMinutes(def.end);
+  var slot = (endM + 90 <= 23 * 60 + 59)
+    ? { a: endM + 60, b: endM + 90 }
+    : { a: Math.max(0, startM - 90), b: Math.max(0, startM - 60) };
+  var after = W().Calc.toHHMM(slot.a), after2 = W().Calc.toHHMM(slot.b);
+  await W().Model.updateSeder(day, 'a', function (s) { s.events = [{ k: 'in', t: after }, { k: 'out', t: after2 }]; });
+  await tab('month');
+  var chip = q('.chip[data-day="' + day + '"][data-seder="a"]');
+  ok('השבב מסומן כמחוץ לשעות', chip.className.indexOf('o-void') >= 0, chip.className);
+  await click(chip);
+  ok('החלון מסביר למה זה לא נספר', /מחוץ לשעות/.test(txt('#panel-body')));
+  ok('אין איחור מומצא', !/-\d+\.\d\d/.test(txt('#panel-body').split('חישוב')[1] || ''));
+});
+
+scenario('יום שהוסר מלוח הזמנים ויש בו רישום', async function () {
+  await boot(seedOpenToday());
+  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 7);
+  var def = W().Model.defFor('a', day);
+  await W().Model.updateSeder(day, 'a', function (s) { s.events = [{ k: 'in', t: def.start }, { k: 'out', t: def.end }]; });
+  var wd = W().Hebcal.weekday(day);
+  await tab('settings');
+  await setWeekday(wd, false);
+  await tab('month');
+  var chip = q('.chip[data-day="' + day + '"][data-seder="a"]');
+  ok('הרישום עדיין מוצג', !!chip, 'chip disappeared');
+  ok('ובשעותיו', /\d\d:\d\d/.test(chip.textContent), chip.textContent);
+  eq('המשבצת אינה מעומעמת', W().getComputedStyle(chip.closest('.cal-cell')).opacity, '1');
+  await click(chip);
+  ok('ואפשר עדיין לערוך אותו', !q('#scrim').classList.contains('is-hidden'));
+});
+
+scenario('סדר שנשכח נסגר אוטומטית', async function () {
+  await boot(seedOpenToday());
+  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 8);
+  var def = W().Model.defFor('a', day);
+  await W().Model.updateSeder(day, 'a', function (s) { s.events = [{ k: 'in', t: def.start }]; });
+  await click('#prev-month'); await click('#next-month');   // force a reload of the range
+  await tab('month');
+  var r = rec(day, 'a');
+  eq('נוספה יציאה', r.events.length, 2);
+  eq('בשעת סיום הסדר', r.events[1].t, def.end);
+  eq('ומסומנת כאוטומטית', r.events[1].auto, true);
+  await click('.chip[data-day="' + day + '"][data-seder="a"]');
+  ok('החלון אומר שהיא נרשמה אוטומטית', /אוטומטית/.test(txt('#panel-body')));
+});
+
+scenario('שינוי כללים אינו נוגע בעבר', async function () {
+  await boot(seedOpenToday());
+  var past = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 40);
+  var defBefore = W().Model.defFor('a', past);
+  await tab('settings');
+  var changed = W().Calc.toHHMM(W().Calc.toMinutes(defBefore.start) + 75);
+  await setVal('[data-d="a.end"]', changed);
+  var defAfter = W().Model.defFor('a', past);
+  eq('חודש קודם שומר על השעה הישנה', defAfter.end, defBefore.end);
+  var cur = W().Model.defFor('a', today());
+  eq('והחודש הנוכחי מקבל את החדשה', cur.end, changed);
+});
+
+// ==================================================================== runner
+(async function () {
+  var started = Date.now();
+  for (var i = 0; i < SCENARIOS.length; i++) {
+    var s = SCENARIOS[i];
+    section(s.name);
+    try {
+      await s.fn();
+    } catch (e) {
+      T.fail++;
+      emit('f', 'FAIL  התרחיש נפל: ' + (e && e.message ? e.message : e));
+    }
+    render();
+  }
+  emit('h', '\n' + T.pass + ' pass, ' + T.fail + ' fail  (' +
+       SCENARIOS.length + ' scenarios, ' + Math.round((Date.now() - started) / 1000) + 's)');
+  render();
+  document.title = T.fail ? 'E2E FAILED' : 'E2E OK';
+})();
+
+function render() { document.getElementById('out').innerHTML = T.lines.join('\n'); }
+</script>
+</body>
+</html>

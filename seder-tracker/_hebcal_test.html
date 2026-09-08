@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head><meta charset="utf-8"><title>hebcal test</title></head>
+<body>
+<pre id="out">running…</pre>
+<script src="js/hebcal.js"></script>
+<script>
+var cases = [
+  ['2025-09-23', 5786, 'תשרי', 1,  'ראש השנה תשפ״ו'],
+  ['2026-09-12', 5787, 'תשרי', 1,  'ראש השנה תשפ״ז'],
+  ['2026-04-02', 5786, 'ניסן',  15, 'פסח תשפ״ו'],
+  ['2026-09-03', 5786, 'אלול',  21, 'היום'],
+  ['2024-10-03', 5785, 'תשרי', 1,  'ראש השנה תשפ״ה'],
+  ['2000-01-01', 5760, 'טבת',   23, 'תחילת 2000'],
+  ['2026-03-03', 5786, 'אדר',   14, 'פורים תשפ״ו'],
+  ['2025-12-15', 5786, 'כסלו',  25, 'חנוכה תשפ״ו']
+];
+
+var lines = [];
+var pass = 0, fail = 0;
+cases.forEach(function (c) {
+  var h = Hebcal.hebrewOf(c[0]);
+  var ok = (h.year === c[1] && h.monthName === c[2] && h.day === c[3]);
+  if (ok) pass++; else fail++;
+  lines.push((ok ? 'PASS' : 'FAIL') + '  ' + c[0] + '  ->  ' +
+    Hebcal.gematria(h.day) + ' ' + h.monthName + ' ' + Hebcal.hebrewYearLabel(h.year) +
+    (ok ? '' : '   EXPECTED: ' + c[3] + ' ' + c[2] + ' ' + c[1]) + '   (' + c[4] + ')');
+});
+
+// Round-trip every day across 12 years - conversion must be lossless.
+var rtFail = 0, rtFirst = '';
+var start = Hebcal.keyToAbsolute('2020-01-01');
+var end = Hebcal.keyToAbsolute('2032-01-01');
+for (var a = start; a < end; a++) {
+  var h = Hebcal.absoluteToHeb(a);
+  var back = Hebcal.hebToAbsolute(h.year, h.month, h.day);
+  if (back !== a) { rtFail++; if (!rtFirst) rtFirst = Hebcal.absoluteToKey(a); }
+}
+lines.push('');
+lines.push('round-trip 2020-2032: ' + (end - start) + ' days, ' + rtFail + ' failures' +
+  (rtFirst ? ' (first: ' + rtFirst + ')' : ''));
+
+// Year lengths must always be one of the five legal values.
+var badYear = [];
+for (var y = 5780; y <= 5800; y++) {
+  var d = Hebcal.daysInYear(y);
+  if ([353, 354, 355, 383, 384, 385].indexOf(d) < 0) badYear.push(y + '=' + d);
+}
+lines.push('illegal year lengths 5780-5800: ' + (badYear.length ? badYear.join(', ') : 'none'));
+
+// Month day-counts must sum to the year length.
+var badSum = [];
+for (var y2 = 5780; y2 <= 5800; y2++) {
+  var s = 0;
+  for (var m = 1; m <= Hebcal.monthsInYear(y2); m++) s += Hebcal.daysInMonth(y2, m);
+  if (s !== Hebcal.daysInYear(y2)) badSum.push(y2 + ': ' + s + ' vs ' + Hebcal.daysInYear(y2));
+}
+lines.push('month sums 5780-5800: ' + (badSum.length ? badSum.join(', ') : 'all match'));
+
+// 1 Tishrei may never fall on Sunday, Wednesday or Friday.
+var badAdu = [];
+for (var y3 = 5780; y3 <= 5800; y3++) {
+  var wd = Hebcal.hebToAbsolute(y3, 1, 1) % 7;
+  if (wd === 0 || wd === 3 || wd === 5) badAdu.push(y3 + ' wd=' + wd);
+}
+lines.push('lo ADU rosh 5780-5800: ' + (badAdu.length ? badAdu.join(', ') : 'ok'));
+// Weekday must agree with the JS engine's own Gregorian weekday.
+var wdBad = 0, wdFirst = '';
+for (var a2 = start; a2 < end; a2++) {
+  var k = Hebcal.absoluteToKey(a2);
+  var p = k.split('-');
+  var native = new Date(+p[0], +p[1] - 1, +p[2]).getDay();
+  if (Hebcal.weekday(k) !== native) { wdBad++; if (!wdFirst) wdFirst = k; }
+}
+lines.push('weekday vs native 2020-2032: ' + wdBad + ' mismatches' + (wdFirst ? ' (first ' + wdFirst + ')' : ''));
+
+// monthDays must return a contiguous, correctly sized block.
+var mdBad = [];
+for (var y4 = 5784; y4 <= 5790; y4++) {
+  for (var m4 = 1; m4 <= Hebcal.monthsInYear(y4); m4++) {
+    var days = Hebcal.monthDays('hebrew', y4, m4);
+    if (days.length !== Hebcal.daysInMonth(y4, m4)) mdBad.push(y4 + '/' + m4 + ' len');
+    var h0 = Hebcal.hebrewOf(days[0]);
+    var hN = Hebcal.hebrewOf(days[days.length - 1]);
+    if (h0.day !== 1 || h0.month !== m4 || hN.day !== days.length || hN.month !== m4) {
+      mdBad.push(y4 + '/' + m4 + ' bounds');
+    }
+  }
+}
+lines.push('monthDays 5784-5790: ' + (mdBad.length ? mdBad.join(', ') : 'ok'));
+
+lines.push('');
+lines.push('anchors: ' + pass + ' pass, ' + fail + ' fail');
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head><meta charset="utf-8"><title>calc test</title></head>
+<body>
+<pre id="out">running…</pre>
+<script src="js/calc.js"></script>
+<script>
+var lines = [], pass = 0, fail = 0;
+
+function ev(list) {
+  var out = [];
+  for (var i = 0; i < list.length; i++) out.push({ k: i % 2 === 0 ? 'in' : 'out', t: list[i] });
+  return out;
+}
+
+// Grades matching spec section 10: first band is the grace window.
+var GRADES = [
+  { maxMinutes: 10,   name: 'ללא איחור',      isLate: false },
+  { maxMinutes: 20,   name: 'דרגה 1',         isLate: true  },
+  { maxMinutes: 30,   name: 'דרגה 2',         isLate: true  },
+  { maxMinutes: null, name: 'דרגה 3',         isLate: true  }
+];
+
+function check(label, actual, expected) {
+  var ok = actual === expected;
+  if (ok) pass++; else fail++;
+  lines.push((ok ? 'PASS' : 'FAIL') + '  ' + label + ': ' + actual + (ok ? '' : '  EXPECTED ' + expected));
+}
+
+// ---- spec section 41: the full worked example ----
+var def41 = { start: '09:00', end: '13:00', shortExitMinutes: 8, grades: GRADES };
+var r41 = Calc.evaluate(def41, { events: ev(['09:07','10:15','10:21','11:30','11:45','12:50']) }, null);
+lines.push('--- section 41 (full worked example) ---');
+check('איחור', r41.lateMinutes, 0);
+check('זמן מחוץ לסדר', r41.outsideMinutes, 15);
+check('יציאה מוקדמת', r41.earlyLeaveMinutes, 10);
+check('יציאה קצרה שנסלחה', r41.shortExitMinutes, 6);
+check('זמן לימוד', r41.studyMinutes, 208);
+
+// ---- section 9: early arrival and late departure are both discarded ----
+lines.push('--- section 9 (clamping) ---');
+var def9 = { start: '09:00', end: '13:00', shortExitMinutes: 0, grades: GRADES };
+var r9 = Calc.evaluate(def9, { events: ev(['08:45','13:20']) }, null);
+check('זמן לימוד מוגבל לחלון הסדר', r9.studyMinutes, 240);
+check('הגעה מוקדמת אינה איחור', r9.lateMinutes, 0);
+check('יציאה מאוחרת אינה יציאה מוקדמת', r9.earlyLeaveMinutes, 0);
+
+// ---- section 11: grace window records zero, not the real minutes ----
+lines.push('--- section 11 (grace) ---');
+var r11 = Calc.evaluate(def9, { events: ev(['09:08','13:00']) }, null);
+check('איחור 8 דק׳ בתוך חסד 10', r11.lateMinutes, 0);
+check('דרגה = ללא איחור', r11.gradeName, 'ללא איחור');
+check('לא מסומן כאיחור', r11.isLate, false);
+
+// ---- section 12: a lateness belongs to exactly one grade ----
+lines.push('--- section 12 (single grade) ---');
+var r12 = Calc.evaluate(def9, { events: ev(['09:24','13:00']) }, null);
+check('24 דק׳ -> דרגה 2', r12.gradeName, 'דרגה 2');
+check('דקות איחור מלאות נרשמות', r12.lateMinutes, 24);
+var sum12 = Calc.summarize([{ status: 'recorded', evaluation: r12 }], GRADES);
+check('נספר רק בדרגה 2', JSON.stringify(sum12.gradeCounts), '[0,0,1,0]');
+
+// ---- section 13: early departure ----
+lines.push('--- section 13 (early departure) ---');
+var r13 = Calc.evaluate(def9, { events: ev(['09:00','12:42']) }, null);
+check('יציאה ב-12:42', r13.earlyLeaveMinutes, 18);
+
+// ---- section 16: short exits never accumulate ----
+lines.push('--- section 16 (short exits do not sum) ---');
+var def16 = { start: '09:00', end: '13:00', shortExitMinutes: 5, grades: GRADES };
+var r16 = Calc.evaluate(def16, { events: ev(['09:00','10:00','10:04','11:00','11:04','12:00','12:04','13:00']) }, null);
+check('שלוש יציאות של 4 דק׳ = 0 בחוץ', r16.outsideMinutes, 0);
+check('זמן הלימוד אינו נפגע', r16.studyMinutes, 240);
+
+// ---- section 17: an exit over the threshold counts in full ----
+lines.push('--- section 17 (over threshold counts fully) ---');
+var def17 = { start: '09:00', end: '13:00', shortExitMinutes: 10, grades: GRADES };
+var r17 = Calc.evaluate(def17, { events: ev(['09:00','10:00','10:18','13:00']) }, null);
+check('יציאה של 18 דק׳ נספרת במלואה', r17.outsideMinutes, 18);
+check('זמן לימוד 240-18', r17.studyMinutes, 222);
+
+// ---- section 20: validation rejects impossible records ----
+lines.push('--- section 20 (validation) ---');
+check('יציאה לפני כניסה נתפסת', Calc.validateEvents(ev(['10:00','09:00'])).length > 0, true);
+check('רישום תקין עובר', Calc.validateEvents(ev(['09:00','10:00'])).length, 0);
+check('שעה לא חוקית נתפסת', Calc.validateEvents([{k:'in',t:'25:00'}]).length > 0, true);
+
+// ---- section 40: the three quantities stay independent ----
+lines.push('--- section 40 (independence) ---');
+var r40 = Calc.evaluate(def17, { events: ev(['09:25','10:00','10:30','12:30']) }, null);
+check('איחור', r40.lateMinutes, 25);
+check('בחוץ', r40.outsideMinutes, 30);
+check('יציאה מוקדמת', r40.earlyLeaveMinutes, 30);
+check('לימוד = 185 (12:30-09:25-30)', r40.studyMinutes, 155);
+
+// ---- absence: a stated fact, distinct from "no record" and "cancelled" ----
+lines.push('--- absence ---');
+var today = '2026-09-03', pastDay = '2026-09-01';
+check('חיסור מנצח היעדר רישום',
+  Calc.statusOf(def9, { events: [], absent: true }, pastDay, today, 600, false), 'absent');
+check('ללא סימון = חסר רישום',
+  Calc.statusOf(def9, { events: [] }, pastDay, today, 600, false), 'missing');
+// A seder is a standing obligation, so there is no "cancelled" state any more.
+// A record left over from an older build must not resurrect one.
+check('דגל "לא התקיים" ישן אינו מוכר עוד',
+  Calc.statusOf(def9, { events: [], cancelled: true }, pastDay, today, 600, false), 'missing');
+// A day taken off the timetable must not swallow what was already written on
+// it - the record would be invisible and unreachable.
+check('יום ללא סדר ריק = אין סדר',
+  Calc.statusOf(def9, null, pastDay, today, 600, true), 'noSeder');
+check('יום ללא סדר עם רישום נשאר נרשם',
+  Calc.statusOf(def9, { events: ev(['09:00','13:00']) }, pastDay, today, 600, true), 'recorded');
+check('יום ללא סדר עם חיסור נשאר חיסור',
+  Calc.statusOf(def9, { events: [], absent: true }, pastDay, today, 600, true), 'absent');
+check('יום ללא סדר עם הערה בלבד אינו נעלם',
+  Calc.statusOf(def9, { events: [], note: 'למדתי בבית' }, pastDay, today, 600, true), 'missing');
+check('חיסור אינו חל על יום עתידי',
+  Calc.statusOf(def9, null, '2026-12-31', today, 600, false), 'future');
+
+var sumAbs = Calc.summarize([
+  { status: 'absent',   evaluation: Calc.evaluate(def9, { events: [] }, null) },
+  { status: 'missing',  evaluation: Calc.evaluate(def9, { events: [] }, null) },
+  { status: 'recorded', evaluation: Calc.evaluate(def9, { events: ev(['09:00','13:00']) }, null) },
+  { status: 'noSeder',  evaluation: Calc.evaluate(def9, { events: [] }, null) }
+], GRADES);
+check('הסיכום אינו מכיר עוד סטטוס "לא התקיים"', sumAbs.cancelled === undefined, true);
+check('נספר כחיסור', sumAbs.absent, 1);
+check('חיסור אינו נספר כחסר רישום', sumAbs.missing, 1);
+check('חיסור נכלל בימי הסדר', sumAbs.days, 3);
+check('חיסור אינו מוסיף זמן לימוד', sumAbs.studyMinutes, 240);
+check('חיסור אינו נספר כנרשם', sumAbs.recorded, 1);
+
+// ---- open segment: a seder in progress reports running totals ----
+lines.push('--- live seder ---');
+var rOpen = Calc.evaluate(def9, { events: [{k:'in',t:'09:00'}] }, Calc.toMinutes('10:30'));
+check('פתוח', rOpen.open, true);
+check('זמן רץ', rOpen.studyMinutes, 90);
+// Still inside: the rest of the seder has not been skipped, it has not happened.
+check('אין יציאה מוקדמת כל עוד לא יצאת', rOpen.earlyLeaveMinutes, 0);
+// The minute you arrive, before the clock has moved. The live segment is zero
+// minutes long, and dropping it used to empty the record of anything inside the
+// window - so the plugin announced "הרישום כולו מחוץ לשעות הסדר ואינו נספר"
+// for the first minute after pressing הגעתי, which is precisely when the user
+// is looking at the chip they just created.
+var rJust = Calc.evaluate(def9, { events: [{k:'in',t:'09:20'}] }, Calc.toMinutes('09:20'));
+check('הרגע נכנס - לא "מחוץ לשעות"', rJust.noOverlap, false);
+check('הרגע נכנס - פתוח', rJust.open, true);
+check('הרגע נכנס - אפס דקות לימוד', rJust.studyMinutes, 0);
+check('הרגע נכנס - האיחור נספר כרגיל', rJust.lateRaw, 20);
+// A closed record that touches the window at a single point is a different
+// thing, and stays outside: being there at 13:00 for a seder that ended at
+// 13:00 is not a seder that has just begun.
+var rEdge = Calc.evaluate(def9, { events: ev(['13:00','14:00']) }, null);
+check('רישום שנוגע בקצה בלבד נשאר מחוץ לשעות', rEdge.noOverlap, true);
+
+var rClosed = Calc.evaluate(def9, { events: ev(['09:00','10:30']) }, Calc.toMinutes('10:30'));
+check('אחרי היציאה כן נספרת יציאה מוקדמת', rClosed.earlyLeaveMinutes, 150);
+
+// ---- display format: hours.minutes, deficits carry a minus ----
+lines.push('--- H.MM formatting ---');
+check('60 דק׳ = 1.00', Calc.formatHM(60), '1.00');
+check('90 דק׳ = 1.30 (לא 1.5)', Calc.formatHM(90), '1.30');
+check('7 דק׳ = 0.07', Calc.formatHM(7), '0.07');
+check('0 = 0.00', Calc.formatHM(0), '0.00');
+// A deficit opens with U+200E so the minus is drawn on the left inside RTL text.
+check('איחור של שעה = -1.00', Calc.formatDeficit(60), '‎-1.00');
+check('איחור של 25 דק׳ = -0.25', Calc.formatDeficit(25), '‎-0.25');
+check('חוסר אפס ללא סימן מינוס', Calc.formatDeficit(0), '0.00');
+
+// ---- a record with no overlap with the window counts as nothing, and says so ----
+lines.push('--- outside the window ---');
+var rOut = Calc.evaluate(def9, { events: ev(['14:30','15:10']) }, null);
+check('מסומן כמחוץ לשעות', rOut.noOverlap, true);
+check('אין איחור של 5 שעות', rOut.lateMinutes, 0);
+check('אין יציאה מוקדמת', rOut.earlyLeaveMinutes, 0);
+check('אין זמן לימוד', rOut.studyMinutes, 0);
+check('לא מדורג', rOut.gradeIndex, null);
+check('יש אזהרה', rOut.warnings.length, 1);
+var rBefore = Calc.evaluate(def9, { events: ev(['08:00','08:30']) }, null);
+check('כניסה ויציאה לפני ההתחלה = מחוץ לשעות', rBefore.noOverlap, true);
+
+// ---- arriving exactly on time is never late, whatever the first band says ----
+lines.push('--- zero lateness ---');
+var LATE_FIRST = [{ maxMinutes: 10, name: 'x', isLate: true }, { maxMinutes: null, name: 'y', isLate: true }];
+var rZero = Calc.evaluate({ start: '09:00', end: '13:00', shortExitMinutes: 0, grades: LATE_FIRST },
+                          { events: ev(['09:00','13:00']) }, null);
+check('0 דק׳ אינו איחור גם בדרגה "נחשב איחור"', rZero.isLate, false);
+var rOne = Calc.evaluate({ start: '09:00', end: '13:00', shortExitMinutes: 0, grades: LATE_FIRST },
+                         { events: ev(['09:01','13:00']) }, null);
+check('דקה אחת כן נחשבת אם הדרגה אומרת כך', rOne.isLate, true);
+
+// ---- a record outside the window is a day, but not a seder that was kept ----
+lines.push('--- outside the window in the summary ---');
+var sumOut = Calc.summarize([{ status: 'recorded', evaluation: rOut }], GRADES);
+check('רישום מחוץ לשעות אינו נספר כנרשם', sumOut.recorded, 0);
+check('היום עצמו נספר', sumOut.days, 1);
+check('נספר כרישום מחוץ לשעות', sumOut.noOverlap, 1);
+check('אינו מוסיף זמן לימוד', sumOut.studyMinutes, 0);
+
+// The invariant the engine states about itself: every recorded seder lands in
+// exactly one grade band, so the bands sum to `recorded` and to nothing else.
+var sumMix = Calc.summarize([
+  { status: 'recorded', evaluation: r12 },
+  { status: 'recorded', evaluation: rOut }
+], GRADES);
+var mixGrades = 0;
+for (var gi = 0; gi < sumMix.gradeCounts.length; gi++) mixGrades += sumMix.gradeCounts[gi];
+check('נרשמו = 1 מתוך שני רישומים', sumMix.recorded, 1);
+check('סכום הדרגות שווה למספר הנרשמים', mixGrades, sumMix.recorded);
+check('שני הימים נספרים', sumMix.days, 2);
+
+var sumAdd = Calc.addSummaries(sumOut, sumMix, GRADES);
+check('חיבור סיכומים שומר על המונה החדש', sumAdd.noOverlap, 2);
+check('חיבור סיכומים שומר על הנרשמים', sumAdd.recorded, 1);
+check('חיבור סיכומים שומר על הימים', sumAdd.days, 3);
+
+// ---- stray records outside the window must not stand in for the real ones ----
+// Both of these used to read as a perfect day: the discarded pair was still the
+// "first arrival" / "last departure" the deficits were measured against.
+var defStray = { start: '09:00', end: '12:00', shortExitMinutes: 10, grades: GRADES };
+var rStrayIn = Calc.evaluate(defStray, { events: ev(['07:00','07:30','10:00','12:00']) }, null);
+lines.push('--- stray records outside the window ---');
+check('רישום מוקדם זר אינו מבטל את האיחור', rStrayIn.lateMinutes, 60);
+check('רישום זר אינו מוסיף זמן לימוד', rStrayIn.studyMinutes, 120);
+var rStrayOut = Calc.evaluate(defStray, { events: ev(['09:00','11:00','12:30','13:00']) }, null);
+check('רישום מאוחר זר אינו מבטל יציאה מוקדמת', rStrayOut.earlyLeaveMinutes, 60);
+var rStrayMid = Calc.evaluate(defStray, { events: ev(['09:00','10:00','13:00','13:30']) }, null);
+check('מקטע שכולו אחרי הסדר אינו נחשב ליציאה', rStrayMid.earlyLeaveMinutes, 120);
+
+// ---- arriving before the seder opens ----
+// Sitting in your seat at 08:00 waiting for a 09:00 seder is not a record
+// "outside the hours"; it simply has not started counting yet.
+var rEarlyOpen = Calc.evaluate(defStray, { events: ev(['08:00']) }, 8 * 60 + 30);
+lines.push('--- arriving before the seder opens ---');
+check('הגעה מוקדמת אינה מסומנת כמחוץ לשעות', rEarlyOpen.noOverlap, false);
+check('הגעה מוקדמת אינה מזכה בזמן לימוד', rEarlyOpen.studyMinutes, 0);
+check('הגעה מוקדמת אינה איחור', rEarlyOpen.lateMinutes, 0);
+var rEarlyRun = Calc.evaluate(defStray, { events: ev(['08:00']) }, 9 * 60 + 30);
+check('משהסדר התחיל הזמן נספר', rEarlyRun.studyMinutes, 30);
+
+// ---- the stretches the report prints ----
+// The complaint this answers: someone who came at 09:00, was gone from 10:30 to
+// 11:30 and left at 13:00 was shown as "09:00-13:00", which is a claim about
+// the day that is simply untrue.
+function pres(v) {
+  var out = [];
+  for (var i = 0; i < v.presence.length; i++) {
+    out.push(Calc.toHHMM(v.presence[i][0]) + '-' + Calc.toHHMM(v.presence[i][1]));
+  }
+  return out.join(' | ');
+}
+var defP = { start: '09:00', end: '13:00', shortExitMinutes: 10, grades: GRADES };
+lines.push('--- מקטעי נוכחות ---');
+check('יום רצוף הוא מקטע אחד',
+      pres(Calc.evaluate(defP, { events: ev(['09:00','13:00']) }, null)), '09:00-13:00');
+check('יציאה של שעה שוברת לשני מקטעים',
+      pres(Calc.evaluate(defP, { events: ev(['09:00','10:30','11:30','13:00']) }, null)),
+      '09:00-10:30 | 11:30-13:00');
+// A short exit is forgiven by every total, so it must not split a stretch here
+// either - the detail would then contradict the numbers printed beside it.
+var rShortP = Calc.evaluate(defP, { events: ev(['09:00','10:30','10:36','13:00']) }, null);
+check('יציאה קצרה אינה שוברת מקטע', pres(rShortP), '09:00-13:00');
+check('יציאה קצרה אינה נספרת כזמן בחוץ', rShortP.outsideMinutes, 0);
+// Early arrival and late departure are discarded before the stretches are cut,
+// exactly as they are before every other number is worked out.
+check('המקטעים חתוכים לשעות הסדר',
+      pres(Calc.evaluate(defP, { events: ev(['08:00','10:00','11:00','14:00']) }, null)),
+      '09:00-10:00 | 11:00-13:00');
+// Left in the middle and back in the room now: the last stretch has no end yet.
+var rLiveP = Calc.evaluate(defP, { events: ev(['09:00','10:00','11:00']) }, 11 * 60 + 30);
+check('מקטע פתוח מסתיים בשעה הנוכחית', pres(rLiveP), '09:00-10:00 | 11:00-11:30');
+check('מקטע פתוח מסומן ככזה', rLiveP.presenceOpen, true);
+// A record with nothing inside the hours has no stretches at all; the report
+// falls back to the raw times so the mistake stays visible and fixable.
+check('רישום מחוץ לשעות אינו מייצר מקטעים',
+      Calc.evaluate(defP, { events: ev(['14:00','15:00']) }, null).presence.length, 0);
+check('יום ללא רישום אינו מייצר מקטעים',
+      Calc.evaluate(defP, { events: [] }, null).presence.length, 0);
+
+lines.push('');
+lines.push(pass + ' pass, ' + fail + ' fail');
+document.getElementById('out').textContent = lines.join('\n');
+</script>
+</body>
+</html>

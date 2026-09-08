@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>שמירת סדרים</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div class="app-shell">
+
+  <header class="topbar">
+    <h1 class="topbar-title">שמירת סדרים</h1>
+    <span class="topbar-subtitle" id="hebrew-today"></span>
+    <span class="topbar-spacer"></span>
+    <nav class="tabs" id="view-tabs">
+      <button class="tab is-active" type="button" data-view="month">חודש</button>
+      <button class="tab" type="button" data-view="report">סיכום</button>
+      <button class="tab" type="button" data-view="settings">הגדרות</button>
+    </nav>
+    <button class="icon-btn" type="button" id="about-btn" title="אודות">?</button>
+  </header>
+
+  <main class="app-content" id="content">
+
+    <!-- ============================ month view ============================ -->
+    <section class="view" id="view-month">
+
+      <!-- The daily action, kept at the top: the spec asks for the routine to be
+           nothing more than "הגעתי" / "יצאתי". -->
+      <div class="punch-bar" id="punch-bar"></div>
+
+      <div class="month-head">
+        <div class="month-nav">
+          <button class="nav-btn" type="button" id="prev-month" title="חודש קודם">›</button>
+          <span class="month-label" id="month-label"></span>
+          <button class="nav-btn" type="button" id="next-month" title="חודש הבא">‹</button>
+          <button class="link-btn" type="button" id="today-btn">היום</button>
+        </div>
+        <!-- Filled from JS, and only when there is more than one seder to
+             choose between. Someone who learns in two kollels wants one month
+             on screen at a time; everyone else must not see a control at all. -->
+        <span id="seder-filter-slot"></span>
+        <div class="seg" id="view-mode">
+          <button class="seg-btn is-active" type="button" data-mode="calendar">לוח</button>
+          <button class="seg-btn" type="button" data-mode="table">טבלה</button>
+        </div>
+      </div>
+
+      <!-- Printing hides the month header, so the month has to be named
+           somewhere that survives - otherwise the sheet comes out undated. -->
+      <h2 class="print-only print-title" id="print-title"></h2>
+      <div id="month-body"></div>
+
+      <!-- Downloading is an occasional action, so it sits out of the way in the
+           corner instead of competing with the month navigation for the header.
+           It lives inside the view, so it disappears with it. -->
+      <div class="corner-actions">
+        <button class="btn is-small" type="button" id="month-xlsx">הורדת Excel</button>
+        <button class="btn is-small" type="button" id="month-print">הורדת PDF</button>
+      </div>
+    </section>
+
+    <!-- ============================ report view =========================== -->
+    <section class="view is-hidden" id="view-report">
+      <div class="month-head">
+        <div class="month-nav">
+          <button class="nav-btn" type="button" id="r-prev-month" title="חודש קודם">›</button>
+          <span class="month-label" id="r-month-label"></span>
+          <button class="nav-btn" type="button" id="r-next-month" title="חודש הבא">‹</button>
+        </div>
+        <span id="r-seder-filter-slot"></span>
+      </div>
+      <h2 class="print-only print-title" id="r-print-title"></h2>
+      <div id="report-body"></div>
+
+      <!-- Same corner as the month view's, so "where do I download from" has one
+           answer everywhere in the plugin. -->
+      <div class="corner-actions">
+        <button class="btn is-small" type="button" id="export-xlsx">ייצוא Excel</button>
+        <button class="btn is-small" type="button" id="export-pdf">PDF / הדפסה</button>
+      </div>
+    </section>
+
+    <!-- =========================== settings view ========================== -->
+    <section class="view is-hidden" id="view-settings">
+      <div id="settings-body"></div>
+    </section>
+
+  </main>
+</div>
+
+<!-- Day detail overlay. One seder at a time, opened from a cell. -->
+<div class="scrim is-hidden" id="scrim">
+  <div class="panel" role="dialog" aria-modal="true" aria-labelledby="panel-title">
+    <header class="panel-head">
+      <h2 class="panel-title" id="panel-title"></h2>
+      <button class="icon-btn" type="button" id="panel-close" title="סגירה">✕</button>
+    </header>
+    <div class="panel-body" id="panel-body"></div>
+  </div>
+</div>
+
+<!-- "From when does this change apply?" Put up in front of every change to the
+     dated rules, and built fresh each time it opens. -->
+<div class="scrim is-hidden" id="ask-scrim">
+  <div class="panel is-narrow" role="dialog" aria-modal="true" aria-labelledby="ask-title">
+    <header class="panel-head">
+      <h2 class="panel-title" id="ask-title"></h2>
+    </header>
+    <div class="panel-body" id="ask-body"></div>
+    <footer class="panel-foot">
+      <button class="btn is-primary" type="button" id="ask-ok">החלה</button>
+      <button class="btn" type="button" id="ask-cancel">ביטול</button>
+    </footer>
+  </div>
+</div>
+
+<script src="js/hebcal.js"></script>
+<script src="js/calc.js"></script>
+<script src="js/model.js"></script>
+<script src="js/export.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

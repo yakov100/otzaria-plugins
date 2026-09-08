@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>שמירת סדרים — תצוגה מקדימה</title>
+  <link rel="stylesheet" href="css/style.css">
+  <script src="_dev_stub.js"></script>
+  <script>
+    /* `?hour=N` freezes the clock at N:00 before a line of the plugin loads.
+       The plugin reads the wall clock in a dozen places - which seder is running
+       now, whether an arrival is late, whether a forgotten seder should be
+       auto-closed - so a suite that only pretends about the timetable and lets
+       the real clock through is testing an hour that does not exist. Freezing it
+       here, at the entry point every harness goes through, is what lets the same
+       run be repeated for any hour of the day. */
+    (function () {
+      var forced = parseInt(new URLSearchParams(location.search).get('hour'), 10);
+      if (!(forced >= 0 && forced <= 23)) return;
+      var Real = Date, now = new Real();
+      var frozen = new Real(now.getFullYear(), now.getMonth(), now.getDate(), forced, 0, 0);
+      function Frozen(a, b, c, d, e, f) {
+        if (!arguments.length) return new Real(frozen.getTime());
+        if (arguments.length === 1) return new Real(a);
+        return new Real(a, b, c || 1, d || 0, e || 0, f || 0);
+      }
+      Frozen.prototype = Real.prototype;
+      Frozen.parse = Real.parse;
+      Frozen.UTC = Real.UTC;
+      // Left real: it measures elapsed time, not time of day, and the harness
+      // times its own waits with it.
+      Frozen.now = Real.now;
+      window.Date = Frozen;
+    })();
+
+    /* Reuses index.html's real markup rather than duplicating it, so the
+       preview can never drift from what actually ships. */
+    window.addEventListener('DOMContentLoaded', function () {
+      fetch('index.html').then(function (r) { return r.text(); }).then(function (t) {
+        var doc = new DOMParser().parseFromString(t, 'text/html');
+        var scripts = [];
+        doc.body.querySelectorAll('script[src]').forEach(function (s) {
+          scripts.push(s.getAttribute('src'));
+          s.remove();
+        });
+        document.body.innerHTML = doc.body.innerHTML;
+        (function next(i) {
+          if (i >= scripts.length) { window.__bootStub(); return; }
+          var el = document.createElement('script');
+          el.src = scripts[i];
+          el.onload = function () { next(i + 1); };
+          el.onerror = function () { console.error('failed to load', scripts[i]); next(i + 1); };
+          document.head.appendChild(el);
+        })(0);
+      });
+    });
+  </script>
+</head>
+<body></body>
+</html>

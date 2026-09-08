@@ -1,0 +1,24 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "seder-tracker",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "-c",
+        "import functools,http.server as h; s=h.ThreadingHTTPServer(('127.0.0.1',8765), functools.partial(h.SimpleHTTPRequestHandler, directory='seder-tracker')); s.serve_forever()"
+      ],
+      "port": 8765
+    },
+    {
+      "name": "seder-tracker-nocache",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "-c",
+        "import functools,os,http.server as h\nclass H(h.SimpleHTTPRequestHandler):\n    def end_headers(self):\n        self.send_header('Cache-Control','no-store')\n        h.SimpleHTTPRequestHandler.end_headers(self)\nport=int(os.environ.get('PORT','8766'))\nh.ThreadingHTTPServer(('127.0.0.1',port), functools.partial(H, directory='seder-tracker')).serve_forever()\n"
+      ],
+      "port": 8766,
+      "autoPort": true
+    }
+  ]
+}
