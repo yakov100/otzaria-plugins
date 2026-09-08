@@ -409,6 +409,14 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
   overflow-wrap: anywhere;
   line-height: 1.35;
 }
+/* Standing clear of the seder beside it. The note is a sentence and the cell
+   before it ends in a chip with its own outline, so at the shared padding the
+   two run into one another and the eye reads them as one field. Written out
+   against both squeeze rules above, which are otherwise the more specific. */
+.tbl.has-notes th.note-col, .tbl.has-notes td.note-col,
+.tbl-a5 .tbl.has-notes th.note-col, .tbl-a5 .tbl.has-notes td.note-col {
+  padding-inline-start: 28px;
+}
 /* One note to a line: two sedarim on the same day are two remarks, not one
    sentence that happens to have run on. */
 .tbl .note-line { display: block; }

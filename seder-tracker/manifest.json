@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "com.otzaria.seder-tracker",
   "name": "שמירת סדרים",
-  "version": "2.1.0",
+  "version": "2.1.2",
   "description": "רישום ומעקב אישי אחר שמירת סדרי הלימוד בכולל: הגעה, יציאה, איחורים וסיכום חודשי.",
   "author": "יעקבישראל",
   "entrypoint": "index.html",
