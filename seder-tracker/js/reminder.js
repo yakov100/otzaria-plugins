@@ -8,10 +8,10 @@
  *
  * Two host facts shape everything below.
  *
- * A tappable message - one where the tap itself records the arrival - exists
- * only from 0.9.97. On an older host the same message is shown without it, as a
- * reminder to open the plugin, so the feature degrades rather than disappears.
- * The host version is read at run time, not assumed from `minAppVersion`.
+ * The question is a tappable message: the tap itself records the arrival.
+ * That needs a 0.9.97 host, which `minAppVersion` guarantees. If the host
+ * still refuses the tappable strip, a plain message says the same thing
+ * without the button, so the feature degrades rather than disappears.
  *
  * The background instance runs alongside the visible tab rather than instead of
  * it, so the records this module reads may have been changed under it by the
@@ -26,10 +26,10 @@ var Reminder = (function () {
   // question is only ever about the seder running now, and the clock only moves
   // forward, so a newer mark can never be one we still need.
   var ASKED_KEY = 'reminder:asked';
-  // Named rather than left to default, so a tap can never be confused with some
-  // other message this plugin might show later.
-  var TAP_EVENT = 'seder.arrivalTapped';
-  var TAPPABLE_FROM = '0.9.97';
+  // The tap arrives as the SDK's own `ui.messageClicked`, the only event name
+  // the host's validator accepts; the payload's `kind` says what the message
+  // was about, so a tap can never be confused with another message this
+  // plugin shows (the punch's undo rides on the same event).
   // How stale the in-memory copy of the settings may get before the cheap
   // pre-check stops being trusted. It used to be five minutes, on the reasoning
   // that an old timetable is invisible - but it is exactly the timetable the
@@ -47,24 +47,6 @@ var Reminder = (function () {
     return n.getHours() * 60 + n.getMinutes();
   }
 
-  /** Compare two dotted version strings numerically. */
-  function cmpVersion(a, b) {
-    var x = String(a || '').split('.'), y = String(b || '').split('.');
-    for (var i = 0; i < Math.max(x.length, y.length); i++) {
-      var d = (parseInt(x[i], 10) || 0) - (parseInt(y[i], 10) || 0);
-      if (d) return d < 0 ? -1 : 1;
-    }
-    return 0;
-  }
-
-  /* Asked rather than remembered. The answer cannot change while the app runs,
-     but the call is cheap and reached at most twice a day, and a value cached
-     here would be one no test and no reinstall could ever correct. */
-  async function hostAtLeast(want) {
-    var res = await Otzaria.call('app.getInfo');
-    var v = (res && res.success && res.data && res.data.version) || '0';
-    return cmpVersion(v, want) >= 0;
-  }
 
   async function getAsked() {
     var res = await Otzaria.call('storage.get', { key: ASKED_KEY });
@@ -102,47 +84,27 @@ var Reminder = (function () {
   }
 
   /**
-   * Put the question in front of the user, on whichever surface this host has
-   * that can carry an answer.
+   * Put the question in front of the user: the message itself. A tap on it
+   * records the arrival, and until then it stays out of the way at the bottom
+   * of the screen.
    *
-   * From 0.9.97 that is the message itself: a tap on it records the arrival,
-   * and the message stays out of the way at the bottom of the screen until
-   * then. Before 0.9.97 a message cannot be tapped, and a dialog is the only
-   * surface with a button on it - more interruptive, and the price of being
-   * able to answer at all. The dialog's buttons are the host's own and cannot
-   * be relabelled, so the question is phrased for a plain yes.
+   * Kept to one short line. Otzaria draws this strip itself and sizes it to
+   * the text, so every word costs screen: the opening time and the "no
+   * arrival recorded yet" both said what the plugin's own screen already
+   * says, and wrapped the strip onto a second line to say it. The one word
+   * that earns its place is "here": a bare "tap to record" was read as an
+   * instruction to go open the plugin's own tab and record there.
    */
   async function show(def, dayKey) {
-    var opened = def.label + ' התחיל ב־' + def.start;
-    if (await hostAtLeast(TAPPABLE_FROM)) {
-      // Kept to one short line. Otzaria draws this strip itself and sizes it to
-      // the text, so every word costs screen: the opening time and the "no
-      // arrival recorded yet" both said what the plugin's own screen already
-      // says, and wrapped the strip onto a second line to say it. The one word
-      // that earns its place is "here": a bare "tap to record" was read as an
-      // instruction to go open the plugin's own tab and record there.
-      var tappable = await Otzaria.call('ui.showMessage', {
-        message: def.label + ' התחיל · לחצו כאן לרישום',
-        tapEvent: TAP_EVENT,
-        tapPayload: { dayKey: dayKey, sederId: def.id }
-      });
-      return !!(tappable && tappable.success);
-    }
-    var dlg = await Otzaria.call('ui.showConfirm', {
-      title: opened,
-      // No time is named. The dialog can sit unanswered for a while, and the
-      // arrival is recorded at the moment it is answered - a question that
-      // promised 22:53 and wrote 22:58 would be lying about the record.
-      content: 'טרם נרשמה הגעה. לרשום אותה עכשיו?'
+    var tappable = await Otzaria.call('ui.showMessage', {
+      message: def.label + ' התחיל · לחצו כאן לרישום',
+      tapPayload: { kind: 'arrival', dayKey: dayKey, sederId: def.id }
     });
-    if (dlg && dlg.success) {
-      if (dlg.data && dlg.data.confirmed) await record(dayKey, def.id);
-      return true;
-    }
-    // The host refused the dialog. Not every surface is available from every
-    // instance, and a reminder that vanishes because its preferred surface was
-    // unavailable is worse than a plainer one: the message is what this plugin
-    // showed before there was a button, and it is known to work from here.
+    if (tappable && tappable.success) return true;
+    // The host refused the tappable strip. Not every surface is available from
+    // every instance, and a reminder that vanishes because its preferred
+    // surface was unavailable is worse than a plainer one that has to be
+    // followed up in the plugin's own tab.
     var msg = await Otzaria.call('ui.showMessage', {
       message: def.label + ' התחיל · פתחו את שמירת סדרים לרישום'
     });
@@ -163,12 +125,22 @@ var Reminder = (function () {
     Model.clearCache();
     await Model.loadMonth(dayKey.slice(0, 7));
 
+    // The message can sit on screen for hours, or overnight. A tap that comes
+    // after the seder ended - or on another day - must not write an arrival
+    // into a seder that is over: the record would say the user came at 14:00
+    // to a seder that ended at 13:00.
+    var now = nowMinutes();
+    var def = Model.defFor(sederId, dayKey);
+    var s = Calc.toMinutes(def.start), e = Calc.toMinutes(def.end);
+    if (dayKey !== Hebcal.todayKey() || s == null || e == null || now < s || now > e) {
+      return Otzaria.call('ui.showMessage', { message: 'ההודעה כבר אינה עדכנית — לרישום פתחו את שמירת סדרים' });
+    }
     var rec = Model.sederRecord(dayKey, sederId);
     if (rec && rec.events && rec.events.length) {
       return Otzaria.call('ui.showMessage', { message: 'ההגעה כבר נרשמה' });
     }
-    var at = Calc.toHHMM(nowMinutes());
-    await Model.punch(dayKey, sederId, at);
+    var at = Calc.toHHMM(now);
+    await Model.recordArrival(dayKey, sederId, at);
     return Otzaria.call('ui.showSuccess', { message: 'נרשמה הגעה ב־' + at });
   }
 
@@ -211,11 +183,13 @@ var Reminder = (function () {
     asking = true;
     try {
       if (!await show(def, dayKey)) return false;
+      // The mark is written before `asking` is released: a second wake-up
+      // arriving between the two used to find neither and ask again.
+      askedMark = mark;
+      await Otzaria.call('storage.set', { key: ASKED_KEY, value: mark });
     } finally {
       asking = false;
     }
-    askedMark = mark;
-    await Otzaria.call('storage.set', { key: ASKED_KEY, value: mark });
     return true;
   }
 
@@ -245,19 +219,25 @@ var Reminder = (function () {
       }
       return await check();
     } catch (e) {
+      // Swallowed, but not silently: a reminder that dies every minute with no
+      // trace was the worst kind of quiet.
+      if (typeof console !== 'undefined' && console.error) console.error('reminder', e);
       return false;
     }
   }
 
-  /** A tap on a 0.9.97 message. The payload says which seder it was about. */
+  /**
+   * A `ui.messageClicked` for one of this plugin's messages. Only the
+   * reminder's own is answered here; the payload says which seder it was about.
+   */
   async function handleTap(data) {
     var p = (data && data.payload) || {};
-    if (!p.dayKey || !p.sederId) return;
+    if (p.kind !== 'arrival' || !p.dayKey || !p.sederId) return;
     return record(p.dayKey, p.sederId);
   }
 
   return {
-    TAP_EVENT: TAP_EVENT,
+
     wake: wake,
     check: check,
     handleTap: handleTap,

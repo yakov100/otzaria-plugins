@@ -37,8 +37,8 @@
    Each scenario reloads the frame, so no scenario can inherit another's state
    or leave a half-open dialog behind for the next one.
 
-   Run it headless with `_dev/e2e.ps1`, which greps the finished page for the
-   pass/fail line - the same page you are looking at now.
+   Run it headless with `_dev/test.ps1 -Only e2e`, which greps the finished
+   page for the pass/fail line - the same page you are looking at now.
 --------------------------------------------------------------------------- */
 'use strict';
 
@@ -126,6 +126,10 @@ async function click(sel) {
   el.click();
   await settle();
   if (await drainAsk()) await settle();
+  // The name question on the way to a download or a print is passed over here:
+  // the export scenarios look at what left, not at whose name is on it.
+  var ns = q('#name-scrim');
+  if (ns && !ns.classList.contains('is-hidden')) { q('#name-skip').click(); await settle(); }
 }
 
 /* Answer "from which day does this change apply?".
@@ -263,6 +267,19 @@ async function pressEnter(sel) {
   await settle();
 }
 async function tab(name) { await click('[data-view="' + name + '"]'); await settle(); }
+
+/* A day n days back, with the calendar moved to the month it is in. At the
+   start of a Hebrew month "four days ago" lies in the previous month, and the
+   chip a scenario is about to click was simply not on screen - the whole
+   suite failed for the first week of every month. */
+async function pastDay(n) {
+  var H = W().Hebcal;
+  var day = H.absoluteToKey(H.keyToAbsolute(today()) - n);
+  var kind = (W().Model.getSettings() || {}).calendarKind || 'hebrew';
+  var a = H.monthOf(kind, today()), b = H.monthOf(kind, day);
+  if (a.year !== b.year || a.month !== b.month) await click('#prev-month');
+  return day;
+}
 
 // --------------------------------------------------------------- host control
 var host = { confirm: true, applyFrom: 'now', confirmEdits: true, asked: [], toasts: [], printed: 0, downloads: [], pickFile: null };
@@ -492,7 +509,7 @@ scenario('הגעתי מבטל חיסור', async function () {
 // ------------------------------------------------------------- manual entry
 scenario('הזנה ידנית, עריכה ומחיקה', async function () {
   await boot(seedOpenToday());
-  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 3);
+  var day = await pastDay(3);
   await click('.chip[data-day="' + day + '"][data-seder="a"]');
   ok('חלון הפירוט נפתח', !q('#scrim').classList.contains('is-hidden'));
 
@@ -533,7 +550,7 @@ scenario('הזנה ידנית, עריכה ומחיקה', async function () {
 
 scenario('Enter מוסיף מקטע', async function () {
   await boot(seedOpenToday());
-  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 4);
+  var day = await pastDay(4);
   await click('.chip[data-day="' + day + '"][data-seder="a"]');
   var def = W().Model.defFor('a', day);
   q('#new-in').value = def.start;
@@ -544,7 +561,7 @@ scenario('Enter מוסיף מקטע', async function () {
 
 scenario('חיסור והערה', async function () {
   await boot(seedOpenToday());
-  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 5);
+  var day = await pastDay(5);
   await click('.chip[data-day="' + day + '"][data-seder="a"]');
   await click('#toggle-absent');
   eq('חיסור נשמר', rec(day, 'a').absent, true);
@@ -1204,9 +1221,7 @@ scenario('תקופה שהזמנים בה שונים', async function () {
   eq('לפניה', W().Model.defFor('a', today()).start, base.start);
   eq('ואחריה חוזרים מאליהם',
      W().Model.defFor('a', H.absoluteToKey(H.keyToAbsolute(to) + 1)).start, base.start);
-  ok('והיום מסומן בלוח', (function () {
-    return true;
-  })());
+  eq('והתקופה חלה על היום שנבחר', (W().Model.periodFor(from) || {}).id, p.id);
 
   // Half a pair is the one state a rule must never be left in.
   await click('[data-peredit="' + p.id + '"]');
@@ -1335,7 +1350,11 @@ scenario('קובץ גיבוי פגום נדחה', async function () {
 // ------------------------------------------------------------------ exports
 scenario('ייצוא החודש והדפסה', async function () {
   await boot(seedOpenToday());
-  await W().Model.updateSeder(today(), 'a', function (s) { s.events = [{ k: 'in', t: '09:00' }, { k: 'out', t: '13:00' }]; });
+  // Inside seder א׳'s own hours for today, which the seed places around the
+  // clock: a fixed 09:00-13:00 fell outside the window at some hours of the
+  // day, and the sheet then rightly showed the clipped stretch instead.
+  var defA = W().Model.defFor('a', today());
+  await W().Model.updateSeder(today(), 'a', function (s) { s.events = [{ k: 'in', t: defA.start }, { k: 'out', t: defA.end }]; });
   await tab('month');
   await click('#month-xlsx');
   eq('נוצר קובץ אקסל', host.downloads.length, 1);
@@ -1346,7 +1365,7 @@ scenario('ייצוא החודש והדפסה', async function () {
   ok('יש שורת כותרת ושורה לכל יום', rows.length > 20);
   var mine = rows.filter(function (r) { return r[1] === today(); })[0];
   ok('היום שנרשם מופיע בקובץ', !!mine, JSON.stringify(rows[1]));
-  ok('ובו השעות ולא "אין סדר"', /09:00/.test(mine.join(' ')), mine.join(' | '));
+  ok('ובו השעות ולא "אין סדר"', mine.join(' ').indexOf(defA.start) >= 0, mine.join(' | '));
 
   await click('#month-print');
   eq('ההדפסה הופעלה', host.printed, 1);
@@ -1395,7 +1414,7 @@ scenario('ייצוא הסיכום', async function () {
 // -------------------------------------------------------------- edge cases
 scenario('רישום מחוץ לחלון הסדר', async function () {
   await boot(seedOpenToday());
-  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 6);
+  var day = await pastDay(6);
   var def = W().Model.defFor('a', day);
   // An hour that the seder does not cover, wherever the seder happens to be.
   // After it when the day has room, otherwise before it: clamping to 23:30
@@ -1418,7 +1437,7 @@ scenario('רישום מחוץ לחלון הסדר', async function () {
 
 scenario('יום שהוסר מלוח הזמנים ויש בו רישום', async function () {
   await boot(seedOpenToday());
-  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 7);
+  var day = await pastDay(7);
   var def = W().Model.defFor('a', day);
   await W().Model.updateSeder(day, 'a', function (s) { s.events = [{ k: 'in', t: def.start }, { k: 'out', t: def.end }]; });
   var wd = W().Hebcal.weekday(day);
@@ -1435,7 +1454,7 @@ scenario('יום שהוסר מלוח הזמנים ויש בו רישום', async
 
 scenario('סדר שנשכח נסגר אוטומטית', async function () {
   await boot(seedOpenToday());
-  var day = W().Hebcal.absoluteToKey(W().Hebcal.keyToAbsolute(today()) - 8);
+  var day = await pastDay(8);
   var def = W().Model.defFor('a', day);
   await W().Model.updateSeder(day, 'a', function (s) { s.events = [{ k: 'in', t: def.start }]; });
   await click('#prev-month'); await click('#next-month');   // force a reload of the range

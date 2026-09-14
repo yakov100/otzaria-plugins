@@ -127,6 +127,18 @@ var Model = (function () {
       // seder added later shows up instead of being silently filtered out.
       // Nothing here changes what is recorded.
       display: { sedarim: null },
+      // The day the plugin started keeping score. A seder nobody recorded on a
+      // day before it is not "missing" - it was never asked for - and is not
+      // counted: a plugin installed on the 20th used to open on nineteen days
+      // of חסר. Null on storage from before this field, whose history is
+      // real; the install day on a fresh install, written at once so a second
+      // instance or tomorrow's boot cannot move it.
+      trackingFrom: null,
+      // Whether the one-time opening card has been dismissed.
+      welcomeSeen: false,
+      // The name at the head of a downloaded or printed sheet, asked for on
+      // the way out and remembered for next time.
+      reporterName: '',
       // Kept only so a schema-5 file has somewhere to be migrated from; the
       // live ranges are periods with `noSeder` set. Left in place rather than
       // emptied, so rolling back to an older build finds its data intact.
@@ -156,15 +168,60 @@ var Model = (function () {
   }
 
   // ------------------------------------------------------------- transport
-  async function get(key) {
-    var res = await Otzaria.call('storage.get', { key: key });
-    if (!res.success) return null;
-    return res.data;
+  /**
+   * A read or write the host refused, as an error the screens can name.
+   *
+   * Refusal and absence used to look the same: `get` returned null for a key
+   * that was never written and for a read the host turned down (a rate limit,
+   * an internal error), and the plugin took "could not read" for "nothing
+   * there". A month that failed to load was cached empty, and the next tap on
+   * הגעתי wrote that emptiness back over every day already recorded in it;
+   * settings that failed to load became the defaults, and the next trivial
+   * save wrote the defaults over the real ones. So a refusal throws, and the
+   * caller decides what to show.
+   */
+  function storageError(op, key, err) {
+    var e = new Error(op === 'read' ? 'הקריאה מהאחסון נכשלה' : 'השמירה נכשלה — הנתונים לא נכתבו');
+    e.storage = op;
+    e.key = key;
+    e.cause = err || null;
+    return e;
   }
 
+  function isStorageError(e) { return !!(e && e.storage); }
+
+  /** One key, or null when it was never written. Throws when the host refuses. */
+  async function get(key) {
+    var res = await Otzaria.call('storage.get', { key: key });
+    if (!res || !res.success) throw storageError('read', key, res && res.error);
+    return res.data == null ? null : res.data;
+  }
+
+  /** Throws when the host refuses; there is no "false" a caller could ignore. */
   async function set(key, value) {
     var res = await Otzaria.call('storage.set', { key: key, value: value });
-    return res.success;
+    if (!res || !res.success) throw storageError('write', key, res && res.error);
+    return true;
+  }
+
+  async function remove(key) {
+    var res = await Otzaria.call('storage.remove', { key: key });
+    // A key that is already gone is what removing it was for.
+    var missing = res && res.error && /not_found/.test(String(res.error.code || ''));
+    if (!res || (!res.success && !missing)) throw storageError('write', key, res && res.error);
+    return true;
+  }
+
+  /** The names of every stored month, 'YYYY-MM', earliest first. */
+  async function listMonthKeys() {
+    var res = await Otzaria.call('storage.list', {});
+    if (!res || !res.success) throw storageError('read', '*', res && res.error);
+    var keys = res.data || [], out = [];
+    for (var i = 0; i < keys.length; i++) {
+      var k = typeof keys[i] === 'string' ? keys[i] : (keys[i] && keys[i].key);
+      if (k && k.indexOf('m:') === 0) out.push(k.slice(2));
+    }
+    return out.sort();
   }
 
   // -------------------------------------------------------------- settings
@@ -172,6 +229,11 @@ var Model = (function () {
     var stored = await get('settings');
     if (!stored || typeof stored !== 'object') {
       settings = defaultSettings();
+      settings.trackingFrom = Hebcal.todayKey();
+      // Written at once rather than held until the first edit: the tracking
+      // day above has to be the install day, and a copy that lived only in
+      // memory was re-minted on every boot until something else was saved.
+      await set('settings', settings);
       return settings;
     }
     settings = adoptSettings(stored);
@@ -201,10 +263,10 @@ var Model = (function () {
       s.display.sedarim = [s.display.seder];
       delete s.display.seder;
     }
-    migrateSchedules(s);
-    migratePeriods(s);
-    normalizeGrades(s);
     var was = stored.version || 1;
+    migrateSchedules(s, was);
+    migratePeriods(s, was);
+    normalizeGrades(s);
     // Written by a newer build. Leave the recorded schema alone - claiming this
     // build's number over it would quietly disown whatever that build added.
     s.version = was > SCHEMA ? was : SCHEMA;
@@ -222,7 +284,7 @@ var Model = (function () {
    * judged by exactly the rule it was judged by yesterday, and only a
    * deliberate edit from here on can differ.
    */
-  function migrateSchedules(s) {
+  function migrateSchedules(s, was) {
     if (!s.schedules || !s.schedules.length) s.schedules = defaultSettings().schedules;
     for (var i = 0; i < s.schedules.length; i++) {
       var entry = s.schedules[i];
@@ -237,7 +299,12 @@ var Model = (function () {
       for (var w = 0; w < 7; w++) {
         if (entry.weekDays.indexOf(w) >= 0) continue;
         var off = entry.byDay[String(w)] || (entry.byDay[String(w)] = {});
-        if (!Array.isArray(off.sedarim)) off.sedarim = [];
+        // Before schema 7 the study week was the ruling: a day outside it was
+        // off whatever the seder rows said about it. So on the way up from
+        // there the rows are overruled, not merely filled in - a Friday that
+        // was off, with a stale seder list left under it, used to come back as
+        // a learning day and mark every past Friday as missed.
+        if (was < 7 || !Array.isArray(off.sedarim)) off.sedarim = [];
       }
       // Every seder the settings declare - which before schema 5 was always
       // exactly two, and from here on is whatever the user has left.
@@ -276,9 +343,12 @@ var Model = (function () {
    * and a re-upgrade recognises a range it has already converted by its dates
    * rather than converting it twice.
    */
-  function migratePeriods(s) {
+  function migratePeriods(s, was) {
     if (!Array.isArray(s.periods)) s.periods = [];
-    var ranges = Array.isArray(s.noSeder) ? s.noSeder : [];
+    // Only on the way up from schema 5. The originals stay in `noSeder` for a
+    // rollback to find, and converting them on every load brought back every
+    // period the user had since deleted or re-dated.
+    var ranges = (was < 6 && Array.isArray(s.noSeder)) ? s.noSeder : [];
     for (var i = 0; i < ranges.length; i++) {
       var r = ranges[i];
       if (!r || !r.from || !r.to) continue;
@@ -319,7 +389,16 @@ var Model = (function () {
       var ids = declaredIds(s);
       for (var j = 0; j < ids.length; j++) {
         var g = s.schedules[i][ids[j]] && s.schedules[i][ids[j]].grades;
-        if (g && g.length) g[0].isLate = false;
+        if (!g || !g.length) continue;
+        // In order of their ceilings, the open-ended band last. gradeFor takes
+        // the first band a lateness fits, so a hand-edited backup with the
+        // bands out of order graded every lateness by the wrong one.
+        g.sort(function (a, b) {
+          var x = a.maxMinutes == null ? Infinity : +a.maxMinutes;
+          var y = b.maxMinutes == null ? Infinity : +b.maxMinutes;
+          return x - y;
+        });
+        g[0].isLate = false;
       }
     }
   }
@@ -342,9 +421,20 @@ var Model = (function () {
 
   function getSettings() { return settings; }
 
+  var reminderFlagWritten = null;
   async function saveSettings(next) {
     settings = next || settings;
-    return set('settings', settings);
+    await set('settings', settings);
+    // A flat copy of the reminder switch for the manifest's activation
+    // conditions to read: the host wakes the background instance on the
+    // user's movement only while this is not false, so a switched-off
+    // reminder costs no engine at all.
+    var flag = !!(settings.reminder && settings.reminder.enabled);
+    if (flag !== reminderFlagWritten) {
+      await set('reminder:enabled', flag);
+      reminderFlagWritten = flag;
+    }
+    return true;
   }
 
   /** Seder hours in force on a given day. */
@@ -436,22 +526,6 @@ var Model = (function () {
     return false;
   }
 
-  /**
-   * Hide a period that has finished, without changing anything it decided.
-   *
-   * Tidying the list and undoing the period are two different wishes, and only
-   * one of them is what "this is over, get it off my screen" means. The hours a
-   * day was judged by are not stored on the day - they are worked out from the
-   * rules every time the month is drawn - so deleting a finished period would
-   * silently re-judge every day in it. Hiding keeps the past exactly as it was
-   * and still clears the screen.
-   */
-  function hidePeriod(id, hidden) {
-    var p = findPeriod(id);
-    if (!p) return false;
-    if (hidden) p.hidden = true; else delete p.hidden;
-    return true;
-  }
 
   /** A period's hours, with the half-filled and the empty dropped. */
   function cleanHours(hours) {
@@ -491,7 +565,8 @@ var Model = (function () {
     // A seder added this month has no hours on last year's entry, and a month
     // from before it existed still has to render its own columns. Defaults
     // rather than a crash: the day shows nothing recorded, which is the truth.
-    var base = entry[sederId] || defaultSettings().schedules[0].a;
+    var proto = defaultSettings().schedules[0];
+    var base = entry[sederId] || proto[sederId] || proto.b;
     // The same fallback for the hours, and for the same reason. A seder added
     // in the middle of a month has no hours on the rule that governs the days
     // before it, and those days are still drawn - as an empty column, since the
@@ -599,18 +674,6 @@ var Model = (function () {
     return false;
   }
 
-  /**
-   * How many recorded days fall before `dayKey`. Zero means a change taking
-   * effect here cannot rewrite anything already recorded, so there is nothing
-   * to ask the user about.
-   *
-   * A Hebrew month starts mid-Gregorian-month, so the storage month containing
-   * `dayKey` has to be opened and looked at day by day; comparing month keys
-   * alone would miss the first half of it.
-   */
-  async function daysRecordedBefore(dayKey) {
-    return countRecorded(dayKey, false);
-  }
 
   /**
    * How many recorded days fall on `dayKey` or after it - the days a change
@@ -640,13 +703,10 @@ var Model = (function () {
 
   /** The recorded days inside a range, earliest first. */
   async function recordedDayKeys(from, to) {
-    var res = await Otzaria.call('storage.list', {});
-    var keys = (res.success && res.data) ? res.data : [];
+    var names = await listMonthKeys();
     var out = [];
-    for (var i = 0; i < keys.length; i++) {
-      var k = typeof keys[i] === 'string' ? keys[i] : (keys[i] && keys[i].key);
-      if (!k || k.indexOf('m:') !== 0) continue;
-      var name = k.slice(2);
+    for (var i = 0; i < names.length; i++) {
+      var name = names[i];
       // A range can start mid-month, so the months at either end have to be
       // opened and looked at day by day; comparing month keys alone would take
       // in half a month that is not in the range.
@@ -654,10 +714,72 @@ var Model = (function () {
       var month = await loadMonth(name);
       var days = Object.keys(month);
       for (var j = 0; j < days.length; j++) {
-        if (days[j] >= from && days[j] <= to) out.push(days[j]);
+        if (days[j] >= from && days[j] <= to && dayIsRecorded(month[days[j]])) out.push(days[j]);
       }
     }
     return out.sort();
+  }
+
+  /**
+   * Does a stored day say anything - an event, an absence, a note? An empty
+   * shell left by an old backup does not, and used to be counted as a recorded
+   * day in every "this will re-judge N days" question.
+   */
+  function dayIsRecorded(d) {
+    if (!d || typeof d !== 'object') return false;
+    if (d.note) return true;
+    for (var i = 0; i < ALL_SEDER_IDS.length; i++) {
+      if (sederIsRecorded(d[ALL_SEDER_IDS[i]])) return true;
+    }
+    return false;
+  }
+
+  function sederIsRecorded(s) {
+    return !!(s && ((s.events && s.events.length) || s.absent || s.note));
+  }
+
+  /** The days on or after `fromDay` that carry a record for one seder, earliest first. */
+  async function sederRecordDays(fromDay, sederId) {
+    var names = await listMonthKeys();
+    var out = [];
+    for (var i = 0; i < names.length; i++) {
+      if (names[i] < fromDay.slice(0, 7)) continue;
+      var month = await loadMonth(names[i]);
+      var days = Object.keys(month);
+      for (var j = 0; j < days.length; j++) {
+        if (days[j] >= fromDay && month[days[j]] && sederIsRecorded(month[days[j]][sederId])) out.push(days[j]);
+      }
+    }
+    return out.sort();
+  }
+
+  /**
+   * Erase one seder's records from `fromDay` on. Returns how many days lost one.
+   *
+   * What removing a seder from a date means, in the user's own words: from
+   * that day it is gone, records and all - any record left behind kept the
+   * seder on the calendar and gave the month's table a column for it, and the
+   * removal looked as if it had not worked. The days before keep everything;
+   * that is the promise every dated rule makes. The dialog names the count
+   * before anything is written.
+   */
+  async function clearSederRecordsFrom(fromDay, sederId) {
+    var days = await sederRecordDays(fromDay, sederId);
+    var touched = {};
+    for (var i = 0; i < days.length; i++) touched[days[i].slice(0, 7)] = true;
+    var names = Object.keys(touched);
+    for (var k = 0; k < names.length; k++) {
+      // Fresh from storage before writing, like every other month write.
+      delete monthCache[names[k]];
+      var month = await loadMonth(names[k]);
+      for (var j = 0; j < days.length; j++) {
+        if (days[j].slice(0, 7) !== names[k] || !month[days[j]]) continue;
+        delete month[days[j]][sederId];
+        prune(month, days[j]);
+      }
+      await writeMonth(names[k], month);
+    }
+    return days.length;
   }
 
   /**
@@ -672,16 +794,16 @@ var Model = (function () {
   async function clearRecordsIn(from, to) {
     var days = await recordedDayKeys(from, to);
     var touched = {};
-    for (var i = 0; i < days.length; i++) {
-      var ym = days[i].slice(0, 7);
-      var month = await loadMonth(ym);
-      delete month[days[i]];
-      touched[ym] = true;
-    }
-    for (var k in touched) {
-      if (Object.prototype.hasOwnProperty.call(touched, k)) {
-        await set('m:' + k, monthCache[k]);
+    for (var i = 0; i < days.length; i++) touched[days[i].slice(0, 7)] = true;
+    var names = Object.keys(touched);
+    for (var k = 0; k < names.length; k++) {
+      delete monthCache[names[k]];
+      var month = await loadMonth(names[k]);
+      var keys = Object.keys(month);
+      for (var j = 0; j < keys.length; j++) {
+        if (keys[j] >= from && keys[j] <= to) delete month[keys[j]];
       }
+      await writeMonth(names[k], month);
     }
     return days.length;
   }
@@ -695,18 +817,14 @@ var Model = (function () {
    */
   async function countRecorded(dayKey, onOrAfter) {
     var ym = dayKey.slice(0, 7);
-    var res = await Otzaria.call('storage.list', {});
-    var keys = (res.success && res.data) ? res.data : [];
+    var names = await listMonthKeys();
     var n = 0;
-    for (var i = 0; i < keys.length; i++) {
-      var k = typeof keys[i] === 'string' ? keys[i] : (keys[i] && keys[i].key);
-      if (!k || k.indexOf('m:') !== 0) continue;
-      var name = k.slice(2);
-      if (onOrAfter ? name < ym : name > ym) continue;
-      var month = await loadMonth(name);
+    for (var i = 0; i < names.length; i++) {
+      if (onOrAfter ? names[i] < ym : names[i] > ym) continue;
+      var month = await loadMonth(names[i]);
       var days = Object.keys(month);
       for (var j = 0; j < days.length; j++) {
-        if (onOrAfter ? days[j] >= dayKey : days[j] < dayKey) n++;
+        if ((onOrAfter ? days[j] >= dayKey : days[j] < dayKey) && dayIsRecorded(month[days[j]])) n++;
       }
     }
     return n;
@@ -767,6 +885,24 @@ var Model = (function () {
       if (!settings.sedarim[ALL_SEDER_IDS[i]]) return ALL_SEDER_IDS[i];
     }
     return null;
+  }
+
+  /**
+   * A two-hour slot half an hour after the latest seder of `entry`, or null
+   * when the day has no room left for one.
+   */
+  function hoursAfterLast(entry) {
+    var ids = Array.isArray(entry.sedarim) ? entry.sedarim : sederIds();
+    var latest = null;
+    for (var i = 0; i < ids.length; i++) {
+      var h = entry[ids[i]];
+      var e = h && Calc.toMinutes(h.end);
+      if (e != null && (latest == null || e > latest)) latest = e;
+    }
+    if (latest == null) return null;
+    var start = latest + 30, end = start + 120;
+    if (end > 23 * 60 + 59) return null;
+    return { start: Calc.toHHMM(start), end: Calc.toHHMM(end) };
   }
 
   /**
@@ -832,8 +968,11 @@ var Model = (function () {
     }
     var out = sederIds().filter(function (id) { return seen[id]; });
     // A month with nothing recorded and no seder running - a whole month of
-    // bein hazmanim - still needs columns to be a table at all.
-    return out.length ? out : sederIds();
+    // bein hazmanim - still needs columns to be a table at all. The timetable's
+    // own columns, not every seder ever declared: a seder stopped a year ago
+    // keeps its name, and it used to come back as an empty column - and a
+    // filter button - over every such month.
+    return out.length ? out : (dayKeys.length ? sederIdsOfPeriod(dayKeys[0]) : sederIds());
   }
 
   // ------------------------------------------------------------ no-seder
@@ -870,7 +1009,16 @@ var Model = (function () {
       settings.sedarim[id] = { label: label || ('סדר ' + Hebcal.gematria(running.length + 1)) };
     }
     updateSchedule(fromDay, function (entry) {
-      if (!entry[id]) entry[id] = clone(defaultSettings().schedules[0].b);
+      if (!entry[id]) {
+        var fresh = clone(defaultSettings().schedules[0].b);
+        // After the day's last seder rather than on top of it: copying seder
+        // ב׳'s hours gave the new seder the same 16:00-19:00 and the punch bar
+        // two identical cards. The user still sets the real hours; this only
+        // keeps the default from colliding.
+        var slot = hoursAfterLast(entry);
+        if (slot) { fresh.start = slot.start; fresh.end = slot.end; }
+        entry[id] = fresh;
+      }
       if (!Array.isArray(entry.sedarim)) entry.sedarim = sederIds();
       if (entry.sedarim.indexOf(id) < 0) entry.sedarim.push(id);
       entry.sedarim = sederIds().filter(function (x) { return entry.sedarim.indexOf(x) >= 0; });
@@ -965,6 +1113,9 @@ var Model = (function () {
   // -------------------------------------------------------------- records
   async function loadMonth(ymKey) {
     if (monthCache[ymKey]) return monthCache[ymKey];
+    // A refused read throws out of here and nothing is cached: an empty month
+    // in the cache is indistinguishable from a month that failed to load, and
+    // the next write would have stored the emptiness.
     var data = await get('m:' + ymKey);
     data = (data && typeof data === 'object') ? data : {};
     // Migrating lazily, one month at a time, means an upgrade never has to walk
@@ -973,6 +1124,24 @@ var Model = (function () {
     if (migrateMonth(data)) await set('m:' + ymKey, data);
     monthCache[ymKey] = data;
     return data;
+  }
+
+  /**
+   * Store a month, or drop its key once nothing is left in it.
+   *
+   * On success the cache holds exactly what was written. On refusal the cache
+   * entry is dropped: what is in memory is no longer what is stored, and the
+   * next read has to show the truth rather than an edit that never landed.
+   */
+  async function writeMonth(ym, month) {
+    try {
+      if (Object.keys(month).length) await set('m:' + ym, month);
+      else await remove('m:' + ym);
+    } catch (e) {
+      delete monthCache[ym];
+      throw e;
+    }
+    monthCache[ym] = month;
   }
 
   /**
@@ -1023,13 +1192,19 @@ var Model = (function () {
 
   async function updateSeder(dayKey, sederId, mutate) {
     var ym = dayKey.slice(0, 7);
+    // Read fresh, not from this instance's copy. The background instance
+    // writes the same month when the reminder is tapped, and a copy taken
+    // before that tap wrote the tap away - the whole month goes to storage in
+    // one piece. One extra read per write buys a window of milliseconds
+    // instead of thirty seconds.
+    delete monthCache[ym];
     var month = await loadMonth(ym);
     if (!month[dayKey]) month[dayKey] = {};
     if (!month[dayKey][sederId]) month[dayKey][sederId] = { events: [] };
     mutate(month[dayKey][sederId], month[dayKey]);
     prune(month, dayKey);
-    monthCache[ym] = month;
-    return set('m:' + ym, month);
+    await writeMonth(ym, month);
+    return true;
   }
 
   /** Drop records that carry no information, so storage stays small. */
@@ -1054,15 +1229,37 @@ var Model = (function () {
 
   /** Append an arrival or departure at the current clock time. */
   async function punch(dayKey, sederId, nowHHMM) {
-    var rec = sederRecord(dayKey, sederId);
-    var open = rec && Calc.isOpen(rec.events);
     return updateSeder(dayKey, sederId, function (s) {
       s.events = s.events || [];
+      // Decided on the record as stored, inside the write: a copy read before
+      // the month was (re)loaded said "not open" and turned "יצאתי" into a
+      // second arrival.
+      var open = Calc.isOpen(s.events);
       s.events.push({ k: open ? 'out' : 'in', t: nowHHMM });
       // Showing up contradicts "I was not there". The tap wins: an absence is a
       // statement made in advance or in hindsight, and the person is here now.
       s.absent = false;
     });
+  }
+
+  /**
+   * An arrival, unless the seder already has one. Resolves true if it wrote.
+   *
+   * Idempotent on purpose: the reminder's tap is answered by the background
+   * instance and, a moment later, by the visible tab in case that instance
+   * was gone - and two plain punches for one tap would have read as an arrival
+   * followed by a departure in the same minute.
+   */
+  async function recordArrival(dayKey, sederId, nowHHMM) {
+    var wrote = false;
+    await updateSeder(dayKey, sederId, function (s) {
+      s.events = s.events || [];
+      if (s.events.length) return;
+      s.events.push({ k: 'in', t: nowHHMM });
+      s.absent = false;
+      wrote = true;
+    });
+    return wrote;
   }
 
   /**
@@ -1075,31 +1272,50 @@ var Model = (function () {
    * Returns true if anything was written.
    */
   async function autoClose(dayKeys, todayKey, nowMinutes) {
-    var dirty = {};
+    // Which months have anything to close, judged on what is in memory.
+    var months = {};
     for (var i = 0; i < dayKeys.length; i++) {
-      var day = dayKeys[i];
-      if (day > todayKey) continue;
-      var d = dayRecord(day);
+      if (dayKeys[i] > todayKey) continue;
+      var d = dayRecord(dayKeys[i]);
       if (!d) continue;
-      var ids = sederIdsFor(day);
-      for (var j = 0; j < ids.length; j++) {
-        var s = d[ids[j]];
-        if (!s || !Calc.isOpen(s.events)) continue;
-        var def = defFor(ids[j], day);
-        var end = Calc.toMinutes(def.end);
-        if (end == null) continue;
-        if (day === todayKey && nowMinutes < end) continue;   // still in progress
-        var lastIn = Calc.toMinutes(s.events[s.events.length - 1].t);
-        // An arrival after the end (the user confirmed an out-of-hours punch)
-        // cannot be closed before it began; close it where it started instead.
-        var closeAt = Math.max(end, lastIn == null ? end : lastIn);
-        s.events.push({ k: 'out', t: Calc.toHHMM(closeAt), auto: true });
-        dirty[day.slice(0, 7)] = true;
+      for (var j = 0; j < ALL_SEDER_IDS.length; j++) {
+        var s = d[ALL_SEDER_IDS[j]];
+        if (s && Calc.isOpen(s.events)) months[dayKeys[i].slice(0, 7)] = true;
       }
     }
-    var months = Object.keys(dirty);
-    for (var k = 0; k < months.length; k++) await set('m:' + months[k], monthCache[months[k]]);
-    return months.length > 0;
+    var names = Object.keys(months);
+    var wrote = false;
+    for (var k = 0; k < names.length; k++) {
+      // Then fresh from storage before writing, like updateSeder.
+      delete monthCache[names[k]];
+      var month = await loadMonth(names[k]);
+      var dirty = false;
+      for (var m = 0; m < dayKeys.length; m++) {
+        var day = dayKeys[m];
+        if (day.slice(0, 7) !== names[k] || day > todayKey || !month[day]) continue;
+        // Every seder the day has a record for, not only those that run on it:
+        // an arrival on a seder that later stopped, or on a weekday it does not
+        // run, was never closed at all and showed "בפנים מ־" for ever.
+        for (var n = 0; n < ALL_SEDER_IDS.length; n++) {
+          var id = ALL_SEDER_IDS[n];
+          var sr = month[day][id];
+          if (!sr || !Calc.isOpen(sr.events)) continue;
+          var def = defFor(id, day);
+          var end = Calc.toMinutes(def.end);
+          if (end == null) continue;
+          if (day === todayKey && nowMinutes < end) continue;   // still in progress
+          var lastIn = Calc.toMinutes(sr.events[sr.events.length - 1].t);
+          // Each seder closes at its own end, whatever else the day holds. An
+          // arrival after the end (the user confirmed an out-of-hours punch)
+          // cannot be closed before it began; it is closed where it started.
+          var closeAt = Math.max(end, lastIn == null ? end : lastIn);
+          sr.events.push({ k: 'out', t: Calc.toHHMM(closeAt), auto: true });
+          dirty = true;
+        }
+      }
+      if (dirty) { await writeMonth(names[k], month); wrote = true; }
+    }
+    return wrote;
   }
 
   // --------------------------------------------------------- backup / restore
@@ -1109,34 +1325,31 @@ var Model = (function () {
       version: 1,
       schema: SCHEMA,
       exportedAt: new Date().toISOString(),
-      settings: settings,
+      settings: clone(settings),
       months: {}
     };
-    var res = await Otzaria.call('storage.list', {});
-    var keys = (res.success && res.data) ? res.data : [];
-    for (var i = 0; i < keys.length; i++) {
-      var k = typeof keys[i] === 'string' ? keys[i] : (keys[i] && keys[i].key);
-      if (!k || k.indexOf('m:') !== 0) continue;
-      var name = k.slice(2);
+    var names = await listMonthKeys();
+    for (var i = 0; i < names.length; i++) {
+      var name = names[i];
       // Otzaria's call budget refills slowly enough that one fetch per month can
       // strand a long history mid-backup. A cached month is the same data that
       // fetch would return, so only the months nobody opened cost a call. The
       // copy matters: the cache stays live and later edits must not reach into
-      // a backup that was already taken.
-      payload.months[name] = monthCache[name] ? clone(monthCache[name]) : await get(k);
+      // a backup that was already taken. A month that fails to read throws out
+      // of here: a backup with a hole in it is worse than no backup, because a
+      // restore from it would write the hole.
+      var month = monthCache[name] ? clone(monthCache[name]) : await get('m:' + name);
+      if (month && typeof month === 'object') payload.months[name] = month;
     }
     return payload;
   }
 
   /** How much is actually stored, for the settings screen to show. */
   async function dataStats() {
-    var res = await Otzaria.call('storage.list', {});
-    var keys = (res.success && res.data) ? res.data : [];
-    var months = 0;
-    for (var i = 0; i < keys.length; i++) {
-      var k = typeof keys[i] === 'string' ? keys[i] : (keys[i] && keys[i].key);
-      if (k && k.indexOf('m:') === 0) months++;
-    }
+    var months = null;
+    // A figure for the settings screen; a refused read is not worth failing
+    // the whole screen over.
+    try { months = (await listMonthKeys()).length; } catch (e) { months = null; }
     return { months: months, lastBackupAt: settings && settings.lastBackupAt };
   }
 
@@ -1149,28 +1362,49 @@ var Model = (function () {
     if (!payload || payload.format !== 'otzaria-seder-tracker') {
       throw new Error('הקובץ אינו קובץ גיבוי של שמירת סדרים');
     }
+    var months = payload.months || {};
+    if (typeof months !== 'object' || Array.isArray(months)) {
+      throw new Error('קובץ הגיבוי פגום: החודשים אינם קריאים');
+    }
+    // The settings are read before anything is overwritten, so a file whose
+    // settings cannot be understood is refused whole rather than half-applied
+    // with a snapshot already taken and an "undo" on offer for nothing.
+    var next = null;
+    if (payload.settings) {
+      try { next = adoptSettings(payload.settings); }
+      catch (e) { throw new Error('קובץ הגיבוי פגום: ההגדרות אינן קריאות'); }
+    }
     // A restore is the one operation here that overwrites existing records, so
     // the state it replaces is kept aside first and can be put back.
     await set(SNAPSHOT_KEY, await exportAll());
 
-    if (payload.settings) {
-      settings = adoptSettings(payload.settings);
+    if (next) {
+      settings = next;
       await set('settings', settings);
     }
     monthCache = {};
-    var months = payload.months || {};
     var names = Object.keys(months);
+    var written = 0;
     for (var i = 0; i < names.length; i++) {
-      var month = months[names[i]] || {};
+      var month = months[names[i]];
+      // Not an object - null from a backup taken while a read was failing -
+      // is skipped, not written as an empty month over whatever is stored.
+      if (!month || typeof month !== 'object') continue;
       migrateMonth(month);
-      await set('m:' + names[i], month);
-      monthCache[names[i]] = month;
+      var days = Object.keys(month);
+      for (var j = 0; j < days.length; j++) {
+        if (!month[days[j]] || typeof month[days[j]] !== 'object') delete month[days[j]];
+        else prune(month, days[j]);
+      }
+      await writeMonth(names[i], month);
+      written++;
     }
-    return names.length;
+    return written;
   }
 
   async function hasUndo() {
-    var snap = await get(SNAPSHOT_KEY);
+    var snap = null;
+    try { snap = await get(SNAPSHOT_KEY); } catch (e) { return null; }
     return snap && snap.format === 'otzaria-seder-tracker' ? snap.exportedAt : null;
   }
 
@@ -1186,22 +1420,21 @@ var Model = (function () {
     var months = snap.months || {};
     var names = Object.keys(months);
     for (var i = 0; i < names.length; i++) {
-      await set('m:' + names[i], months[names[i]]);
-      monthCache[names[i]] = months[names[i]];
+      var month = months[names[i]];
+      if (!month || typeof month !== 'object') continue;
+      await writeMonth(names[i], month);
     }
     // Months the restore introduced were not in the snapshot, so putting the
     // snapshot back has to remove them too - otherwise "undo" would leave the
     // imported file's extra months behind.
-    var res = await Otzaria.call('storage.list', {});
-    var keys = (res.success && res.data) ? res.data : [];
-    for (var j = 0; j < keys.length; j++) {
-      var k = typeof keys[j] === 'string' ? keys[j] : (keys[j] && keys[j].key);
-      if (!k || k.indexOf('m:') !== 0) continue;
-      if (!Object.prototype.hasOwnProperty.call(months, k.slice(2))) {
-        await Otzaria.call('storage.remove', { key: k });
+    var stored = await listMonthKeys();
+    for (var j = 0; j < stored.length; j++) {
+      if (!Object.prototype.hasOwnProperty.call(months, stored[j])) {
+        await remove('m:' + stored[j]);
+        delete monthCache[stored[j]];
       }
     }
-    await Otzaria.call('storage.remove', { key: SNAPSHOT_KEY });
+    await remove(SNAPSHOT_KEY);
     return names.length;
   }
 
@@ -1233,7 +1466,7 @@ var Model = (function () {
     updateSchedule: updateSchedule,
     scheduleEntries: scheduleEntries,
     removeScheduleEntry: removeScheduleEntry,
-    daysRecordedBefore: daysRecordedBefore,
+
     daysRecordedFrom: daysRecordedFrom,
     clone: clone,
     isNoSederRange: isNoSederRange,
@@ -1243,9 +1476,12 @@ var Model = (function () {
     addPeriod: addPeriod,
     updatePeriod: updatePeriod,
     removePeriod: removePeriod,
-    hidePeriod: hidePeriod,
+
     daysRecordedIn: daysRecordedIn,
     clearRecordsIn: clearRecordsIn,
+    sederRecordDays: sederRecordDays,
+    clearSederRecordsFrom: clearSederRecordsFrom,
+    isStorageError: isStorageError,
     isOffDay: isOffDay,
     loadMonth: loadMonth,
     loadRange: loadRange,
@@ -1253,6 +1489,7 @@ var Model = (function () {
     sederRecord: sederRecord,
     updateSeder: updateSeder,
     punch: punch,
+    recordArrival: recordArrival,
     autoClose: autoClose,
     exportAll: exportAll,
     importAll: importAll,

@@ -9,11 +9,11 @@
   Exit code 0 means every suite passed; 1 means at least one did not, which is
   what a CI step or a pre-publish check wants.
 
-  Usage:
-    powershell -File _dev\test.ps1
-    powershell -File _dev\test.ps1 -Only e2e
-    powershell -File _dev\test.ps1 -KeepServer
-    powershell -File _dev\test.ps1 -Only e2e -Hours 0,2,9,14,22,23
+  Usage (from a plain terminal the execution policy usually needs the flag):
+    powershell -ExecutionPolicy Bypass -File _dev\test.ps1
+    powershell -ExecutionPolicy Bypass -File _dev\test.ps1 -Only e2e
+    powershell -ExecutionPolicy Bypass -File _dev\test.ps1 -KeepServer
+    powershell -ExecutionPolicy Bypass -File _dev\test.ps1 -Only e2e -Hours 0,2,9,14,22,23
 
   -Hours re-runs a suite once per hour given, forcing the seeded seder hours to
   that time of day. The e2e seed places seder A around "now", so a number of
@@ -25,13 +25,29 @@ param(
     [string]$Root       = (Join-Path $PSScriptRoot '..\seder-tracker'),
     [int]   $Port       = 8099,
     [string]$Only       = '',
-    [int[]] $Hours      = @(),
+    [string]$Hours      = '',
     [switch]$KeepServer,
     [switch]$Verbose
 )
 
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path $Root).Path
+
+# -Hours arrives as one string under `powershell -File` ("0,9,14" is not a
+# PowerShell expression there, and [int[]] turned it into the single number
+# 91423 - which the page then ignored and ran at the real hour, reporting
+# green). Split it here and refuse anything that is not an hour.
+$hourList = @()
+if ($Hours -ne '') {
+    foreach ($h in ($Hours -split '[,\s]+')) {
+        if ($h -eq '') { continue }
+        if ($h -notmatch '^\d{1,2}$' -or [int]$h -gt 23) {
+            Write-Host "Bad hour '$h' in -Hours: use whole hours 0-23, comma-separated (e.g. -Hours 0,9,14,23)." -ForegroundColor Red
+            exit 1
+        }
+        $hourList += [int]$h
+    }
+}
 
 $edge = @(
     "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
@@ -62,7 +78,8 @@ function Test-Server { try { $null = Invoke-WebRequest "http://localhost:$Port/"
 $startedServer = $false
 if (-not (Test-Server)) {
     Start-Process powershell -ArgumentList @(
-        '-NoProfile', '-File', (Join-Path $PSScriptRoot 'serve.ps1'), '-Root', $Root, '-Port', $Port
+        '-ExecutionPolicy', 'Bypass', '-NoProfile', '-File', (Join-Path $PSScriptRoot 'serve.ps1'),
+        '-Root', $Root, '-Port', $Port
     ) -WindowStyle Hidden
     $startedServer = $true
     $deadline = (Get-Date).AddSeconds(15)
@@ -80,8 +97,10 @@ function Invoke-Suite($suite, $hour) {
     # command's stderr into an ErrorRecord that stops the script under
     # $ErrorActionPreference = 'Stop'. Redirecting to a file keeps the two streams
     # apart and leaves the exit path to us.
-    $outFile = Join-Path $env:TEMP ("otztest-" + $suite.name + ".html")
-    $errFile = Join-Path $env:TEMP ("otztest-" + $suite.name + ".err")
+    # Named by port as well: two runs of the same suite side by side (two
+    # terminals, two agents) used to write over each other's output.
+    $outFile = Join-Path $env:TEMP ("otztest-" + $suite.name + "-" + $Port + ".html")
+    $errFile = Join-Path $env:TEMP ("otztest-" + $suite.name + "-" + $Port + ".err")
     $p = Start-Process -FilePath $edge -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
         -ArgumentList @(
@@ -130,8 +149,11 @@ $totalFail = 0
 # Without -Hours every suite runs once, at whatever time it is now. The sentinel
 # is -1 rather than $null: `foreach ($x in $null)` iterates zero times in
 # PowerShell 5.1, which silently ran no suites at all.
-$runs = if ($Hours.Count) { $Hours } else { @(-1) }
+$runs = if ($hourList.Count) { $hourList } else { @(-1) }
 
+# The cleanup is in a finally so that Ctrl+C halfway through a run does not
+# leave the server holding the port and the Edge profile on disk.
+try {
 foreach ($s in $suites) {
   foreach ($hour in $runs) {
     $label = if ($hour -lt 0) { $s.name } else { "$($s.name) @$('{0:00}' -f $hour)" }
@@ -150,12 +172,14 @@ foreach ($s in $suites) {
     if ($Verbose -and $r.ok) { Write-Host "               (page: $($s.page))" -ForegroundColor DarkGray }
   }
 }
-
-Remove-Item $profileDir -Recurse -Force -ErrorAction SilentlyContinue
-if ($startedServer -and -not $KeepServer) {
-    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-        Where-Object { $_.CommandLine -like '*serve.ps1*' -and $_.CommandLine -like "*$Port*" } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} finally {
+    Remove-Item $profileDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($startedServer -and -not $KeepServer) {
+        # The exact port, as a whole argument: "*8099*" also matched 18099.
+        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+            Where-Object { $_.CommandLine -like '*serve.ps1*' -and $_.CommandLine -match "-Port\s+$Port(\s|$)" } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 Write-Host ""

@@ -6,7 +6,8 @@
   the workflow the SDK README calls "development in a regular browser" - which
   makes assertions runnable without clicking through the app.
 
-  No Node or Python on this machine, so this uses .NET HttpListener directly.
+  Uses .NET HttpListener directly so it needs nothing beyond PowerShell -
+  no Node, no Python, whatever the machine happens to have.
 
   Usage:  powershell -File _dev/serve.ps1 -Root .\seder-tracker -Port 8099
 #>

@@ -51,13 +51,27 @@
    * settings have been read, or once the day's sedarim are behind us, where the
    * next event of interest is tomorrow and the cap will walk us there.
    */
-  function plan() {
+  async function plan() {
     if (timer) clearTimeout(timer);
     var wait = MAX_SLEEP_MS;
     try {
-      if (Model.getSettings()) {
+      var s = Model.getSettings();
+      if (s) {
         var now = Reminder.nowMinutes();
-        var start = Reminder.nextStart(Hebcal.todayKey(), now);
+        var dayKey = Hebcal.todayKey();
+        var enabled = !!(s.reminder && s.reminder.enabled);
+        var running = enabled && Reminder.windowNow(dayKey, now);
+        var start = enabled ? Reminder.nextStart(dayKey, now) : null;
+        // Nothing left to say today - the last seder is over, the day has none,
+        // or the reminder is off. The minute-by-minute read that keeps this
+        // instance awake is only worth paying while a seder is ahead; the rest
+        // of the time the host is told the work is done and puts the instance
+        // to sleep. The user's next movement, or Otzaria's startup, raises it
+        // again, and boot re-reads everything.
+        if (!running && start === null) {
+          await Otzaria.call('plugin.backgroundDone');
+          return;
+        }
         // Measured to the second, not to the minute. `now` is whole minutes, so
         // planning at 09:13:40 for a 09:14 seder used to mean a 65-second sleep
         // landing at 09:14:45 - most of the opening minute already gone. The
@@ -71,6 +85,7 @@
       }
     } catch (e) {
       // Settings unreadable - the cap alone is a perfectly good schedule.
+      if (typeof console !== 'undefined' && console.error) console.error('reminder plan', e);
     }
     timer = setTimeout(tick, Math.max(1000, wait));
   }
@@ -86,7 +101,9 @@
   });
   Otzaria.on('navigation.changed', function () { Reminder.wake(false); });
   Otzaria.on('reader.current_ref_changed', function () { Reminder.wake(false); });
-  Otzaria.on(Reminder.TAP_EVENT, function (data) {
-    Reminder.handleTap(data).catch(function () {});
+  Otzaria.on('ui.messageClicked', function (data) {
+    Reminder.handleTap(data).catch(function (e) {
+      if (typeof console !== 'undefined' && console.error) console.error('reminder tap', e);
+    });
   });
 })();

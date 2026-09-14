@@ -57,7 +57,6 @@ var monthReads = 0;
 var realCall = Otzaria.call;
 Otzaria.call = function (method, payload) {
   if (method === 'storage.get' && String(payload.key).indexOf('m:') === 0) monthReads++;
-  if (method === 'app.getInfo') return Promise.resolve({ success: true, data: { version: hostVersion }, error: null });
   if (method === 'ui.showConfirm') {
     if (!confirmWorks) return refused();
     confirms.push({ title: payload.title, content: payload.content });
@@ -65,11 +64,13 @@ Otzaria.call = function (method, payload) {
   }
   if (method === 'ui.showMessage' || method === 'ui.showSuccess') {
     if (!messageWorks) return refused();
-    shown.push({ method: method, message: payload.message, tapEvent: payload.tapEvent || null });
+    // The tappable strip is a separate surface the host can refuse on its own.
+    if (payload.tapPayload && !tapWorks) return refused();
+    shown.push({ method: method, message: payload.message, tapPayload: payload.tapPayload || null });
   }
   return realCall(method, payload);
 };
-var hostVersion = '0.9.96';
+var tapWorks = true;
 
 var DAY = '2026-09-07';
 
@@ -82,6 +83,7 @@ async function reset() {
   confirmAnswer = true;
   confirmWorks = true;
   messageWorks = true;
+  tapWorks = true;
   await Model.loadSettings();
   // Default hours: seder א 09:00-13:00, seder ב 16:00-19:00.
 }
@@ -106,7 +108,7 @@ async function reset() {
   confirmAnswer = false;   // asked, not answered: these check the asking
   at(DAY, 9, 20);
   check('בתוך הסדר, טרם נרשם', await Reminder.check(), true);
-  check('השאלה נוקבת בסדר הנכון', confirms[0].title.indexOf('סדר א׳') === 0, true);
+  check('השאלה נוקבת בסדר הנכון', lastMessage().message.indexOf('סדר א׳') === 0, true);
 
   lines.push('');
   lines.push('--- once, not twice ---');
@@ -116,7 +118,7 @@ async function reset() {
   check('עוד שעתיים באותו סדר', await Reminder.check(), false);
   at(DAY, 16, 10);
   check('הסדר הבא כן נשאל בנפרד', await Reminder.check(), true);
-  check('והשאלה על סדר ב׳', confirms[confirms.length - 1].title.indexOf('סדר ב׳') === 0, true);
+  check('והשאלה על סדר ב׳', lastMessage().message.indexOf('סדר ב׳') === 0, true);
 
   lines.push('');
   lines.push('--- a seder already dealt with ---');
@@ -142,69 +144,59 @@ async function reset() {
   check('כשהתזכורת כבויה', await Reminder.check(), false);
 
   lines.push('');
-  lines.push('--- host version decides which surface carries the question ---');
-  /* Before 0.9.97 a message cannot be tapped, so the question goes in a dialog,
-     which is the only surface with a button on it. Confirming records the
-     arrival there and then - the point of the whole feature is not having to
-     open the plugin for it. */
+  lines.push('--- the message carries the question ---');
   await reset();
-  hostVersion = '0.9.96';
   at(DAY, 9, 30);
   await Reminder.check();
-  check('0.9.96 - נשאלת שאלה בדיאלוג', confirms.length, 1);
-  check('0.9.96 - הכותרת נוקבת בסדר ובשעתו', confirms[0].title, 'סדר א׳ התחיל ב־09:00');
-  check('0.9.96 - השאלה אינה נוקבת בשעה', /\d\d:\d\d/.test(confirms[0].content), false);
-  Model.clearCache();
-  await Model.loadMonth(DAY.slice(0, 7));
-  check('0.9.96 - אישור רשם הגעה', Model.sederRecord(DAY, 'a').events.length, 1);
-  check('0.9.96 - בשעה הנוכחית', Model.sederRecord(DAY, 'a').events[0].t, '09:30');
-  check('0.9.96 - והוצגה הודעת אישור', lastMessage().message, 'נרשמה הגעה ב־09:30');
-
-  await reset();
-  hostVersion = '0.9.96';
-  confirmAnswer = false;
-  at(DAY, 9, 30);
-  await Reminder.check();
-  check('0.9.96 - ביטול אינו רושם דבר', Model.sederRecord(DAY, 'a'), null);
-  at(DAY, 10, 0);
-  check('0.9.96 - ואינו נשאל שוב באותו סדר', await Reminder.check(), false);
-
-  await reset();
-  hostVersion = '0.9.97';
-  at(DAY, 9, 30);
-  await Reminder.check();
-  check('0.9.97 - הודעה לחיצה, בלי דיאלוג', confirms.length, 0);
-  check('0.9.97 - עם אירוע לחיצה', lastMessage().tapEvent, Reminder.TAP_EVENT);
-  check('0.9.97 - מזמינה ללחוץ', lastMessage().message.indexOf('לחצו') > 0, true);
+  check('הודעה לחיצה, בלי דיאלוג', confirms.length, 0);
+  check('עם payload של לחיצה', (lastMessage().tapPayload || {}).kind, 'arrival');
+  check('מזמינה ללחוץ', lastMessage().message.indexOf('לחצו') > 0, true);
   /* Otzaria sizes the strip to the text, so length is a visual property and
      not just wording: past about thirty characters it wraps onto a second
      line and starts taking real screen from the book behind it. */
-  check('0.9.97 - ההודעה נשארת בשורה אחת', lastMessage().message.length <= 32, true);
+  check('ההודעה נשארת בשורה אחת', lastMessage().message.length <= 32, true);
 
   lines.push('');
   lines.push('--- a surface the host will not give us ---');
   /* The mark that says "this seder has been asked about" must cost a question
-     the user actually saw. Written before the attempt, a refused dialog used to
-     silence the seder for the rest of the day with nothing to show for it. */
+     the user actually saw. Written before the attempt, a refused message used
+     to silence the seder for the rest of the day with nothing to show for it. */
   await reset();
-  hostVersion = '0.9.96';
-  confirmWorks = false;
+  tapWorks = false;
   at(DAY, 9, 30);
-  check('דיאלוג שנדחה - נופל להודעה', await Reminder.check(), true);
+  check('הודעה לחיצה שנדחתה - נופלת להודעה רגילה', await Reminder.check(), true);
   check('וההודעה מפנה לתוסף', lastMessage().message.indexOf('פתחו') > 0, true);
+  check('ובלי payload של לחיצה', lastMessage().tapPayload, null);
 
   await reset();
-  hostVersion = '0.9.96';
-  confirmWorks = false;
+  tapWorks = false;
   messageWorks = false;
   at(DAY, 9, 30);
   check('כששום משטח אינו זמין - לא נשאל', await Reminder.check(), false);
   // The whole point: nothing was delivered, so nothing was marked, and the
   // next wake-up tries again instead of skipping the day in silence.
-  confirmWorks = true;
+  tapWorks = true;
+  messageWorks = true;
   at(DAY, 9, 40);
   check('והניסיון הבא אינו נחסם', await Reminder.check(), true);
-  check('הפעם השאלה הגיעה', confirms.length, 1);
+  check('הפעם השאלה הגיעה', (lastMessage().tapPayload || {}).kind, 'arrival');
+
+  lines.push('');
+  lines.push('--- a tap that comes too late ---');
+  /* The strip can sit on screen for hours, or overnight. A tap after the
+     seder ended must not write an arrival into a seder that is over. */
+  await reset();
+  at(DAY, 14, 0);
+  await Reminder.handleTap({ payload: { kind: 'arrival', dayKey: DAY, sederId: 'a' } });
+  Model.clearCache();
+  await Model.loadMonth(DAY.slice(0, 7));
+  check('אחרי סיום הסדר - לא נרשם דבר', Model.sederRecord(DAY, 'a'), null);
+  check('ונאמר שההודעה אינה עדכנית', lastMessage().message.indexOf('עדכנית') > 0, true);
+  at('2026-09-08', 9, 30);
+  await Reminder.handleTap({ payload: { kind: 'arrival', dayKey: DAY, sederId: 'a' } });
+  Model.clearCache();
+  await Model.loadMonth(DAY.slice(0, 7));
+  check('ביום אחר - לא נרשם דבר', Model.sederRecord(DAY, 'a'), null);
 
   lines.push('');
   lines.push('--- the tap records the arrival ---');
@@ -212,7 +204,7 @@ async function reset() {
   // behind made this read 09:40 the moment a case was inserted before it.
   await reset();
   at(DAY, 9, 30);
-  await Reminder.handleTap({ payload: { dayKey: DAY, sederId: 'a' } });
+  await Reminder.handleTap({ payload: { kind: 'arrival', dayKey: DAY, sederId: 'a' } });
   Model.clearCache();
   await Model.loadMonth(DAY.slice(0, 7));
   var rec = Model.sederRecord(DAY, 'a');
@@ -222,7 +214,7 @@ async function reset() {
 
   // A second tap on the same message - the host can deliver one twice - must
   // not append an exit on top of the arrival it just recorded.
-  await Reminder.handleTap({ payload: { dayKey: DAY, sederId: 'a' } });
+  await Reminder.handleTap({ payload: { kind: 'arrival', dayKey: DAY, sederId: 'a' } });
   Model.clearCache();
   await Model.loadMonth(DAY.slice(0, 7));
   check('לחיצה חוזרת אינה רושמת יציאה', Model.sederRecord(DAY, 'a').events.length, 1);
@@ -239,7 +231,7 @@ async function reset() {
   await Model.saveSettings();
   at(DAY, 20, 30);
   check('סדר שלישי נשאל עליו', await Reminder.check(), true);
-  check('והשאלה עליו', confirms[confirms.length - 1].title.indexOf('סדר לילה') === 0, true);
+  check('והשאלה עליו', lastMessage().message.indexOf('סדר לילה') === 0, true);
 
   await reset();
   Model.addSeder(DAY, 'סדר לילה');

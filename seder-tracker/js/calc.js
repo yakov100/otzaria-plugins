@@ -195,9 +195,14 @@ var Calc = (function () {
       // "הגעתי" this very minute and the clock has not moved yet. Dropping it
       // emptied `clamped` and the record was declared outside the seder hours
       // - for the first minute after arriving, which is exactly when the user
-      // is looking at it. A *closed* zero-length segment stays dropped: being
-      // there at 13:00 sharp for a seder that ended at 13:00 really is outside.
-      if (b > a || (i === liveIndex && b === a)) {
+      // is looking at it. A closed zero-length segment survives too when its
+      // minute lies inside the window: הגעתי and יצאתי in the same minute is
+      // a pair validateEvents accepts, and dropping it here deleted the
+      // arrival - the day then began at the return from the "break" and read
+      // as late. One at the very end (13:00 sharp for a seder that ended at
+      // 13:00) or wholly before the start stays dropped: that really is outside.
+      var inside = segs[i][0] >= start && segs[i][0] < end;
+      if (b > a || (b === a && (i === liveIndex || inside))) {
         clamped.push([a, b]);
         if (i === liveIndex) liveClamped = true;
       }
@@ -341,7 +346,8 @@ var Calc = (function () {
     for (i = 0; i < entries.length; i++) {
       var e = entries[i];
       if (e.status === 'noSeder') { s.noSeder++; continue; }
-      if (e.status === 'future') continue;
+      // Before the plugin started keeping score there was nothing to keep.
+      if (e.status === 'future' || e.status === 'untracked') continue;
       // An absence still counts as a seder that was supposed to happen, so it
       // belongs in `days` - it just contributes no study time.
       s.days++;
@@ -369,7 +375,7 @@ var Calc = (function () {
     return s;
   }
 
-  function addSummaries(a, b, grades) {
+  function addSummaries(a, b) {
     var s = {};
     var keys = ['days', 'recorded', 'missing', 'absent', 'noSeder', 'noOverlap',
                 'lateCount', 'lateMinutes', 'earlyLeaveMinutes', 'outsideMinutes',

@@ -1,12 +1,15 @@
 /* ---------------------------------------------------------------------------
    Export: Excel, backup file, and printing.
 
-   Otzaria 0.9.96 has no file-writing API at all - fs.writeFile, ui.exportPdf and
-   ui.print all arrive in 0.9.97. So saving happens the only way available to a
-   WebView today: build the bytes in memory and hand them to the browser as a
-   blob download. Otzaria's PluginDownloadHandler answers WebView2 downloads with
-   handled:true, which suppresses its own download panel *without cancelling the
-   download*, so the file still lands in the user's Downloads folder.
+   Otzaria has no API for saving a file into the user's Downloads folder -
+   fs.writeFile (0.9.97) writes into the plugin's own private workspace - so
+   saving happens the way a WebView allows: build the bytes in memory and hand
+   them to the browser as a blob download. Otzaria's PluginDownloadHandler
+   answers WebView2 downloads with handled:true, which suppresses its own
+   download panel *without cancelling the download*, so the file still lands in
+   the user's Downloads folder. That is host behaviour, not documented API: if
+   it ever changes, download() below still returns true - there is nothing to
+   read back - and the "saved" toast would be wrong.
 
    The .xlsx is written directly rather than through a library, because plugins
    cannot load anything from a CDN and a real workbook is only a store-only ZIP
@@ -50,15 +53,17 @@ var Exporter = (function () {
       var crc = crc32(data);
 
       // Bit 11 marks the filename as UTF-8, which Hebrew sheet names need.
+      // The timestamp is 1980-01-01 00:00 (DOS date 0x0021): a zero date is
+      // "month 0, day 0", which strict readers reject.
       var local = [].concat(
-        u32(0x04034b50), u16(20), u16(0x0800), u16(0), u16(0), u16(0),
+        u32(0x04034b50), u16(20), u16(0x0800), u16(0), u16(0), u16(0x0021),
         u32(crc), u32(data.length), u32(data.length),
         u16(nameBytes.length), u16(0)
       );
       parts.push(new Uint8Array(local), nameBytes, data);
 
       central.push(new Uint8Array([].concat(
-        u32(0x02014b50), u16(20), u16(20), u16(0x0800), u16(0), u16(0), u16(0),
+        u32(0x02014b50), u16(20), u16(20), u16(0x0800), u16(0), u16(0), u16(0x0021),
         u32(crc), u32(data.length), u32(data.length),
         u16(nameBytes.length), u16(0), u16(0), u16(0), u16(0), u32(0),
         u32(offset)
@@ -87,6 +92,10 @@ var Exporter = (function () {
   // ----------------------------------------------------------------- xlsx
   function xmlEscape(s) {
     return String(s == null ? '' : s)
+      // Control characters other than tab, newline and return are not legal in
+      // XML 1.0 at all, escaped or not. A note pasted from Word can carry one,
+      // and Excel then declares the whole workbook corrupt.
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
   }

@@ -28,6 +28,9 @@
 
       <!-- The daily action, kept at the top: the spec asks for the routine to be
            nothing more than "הגעתי" / "יצאתי". -->
+      <!-- Shown once, until dismissed: the hours below are a guess until the
+           user says otherwise. -->
+      <div class="welcome is-hidden" id="welcome"></div>
       <div class="punch-bar" id="punch-bar"></div>
 
       <div class="month-head">
@@ -49,6 +52,7 @@
 
       <!-- Printing hides the month header, so the month has to be named
            somewhere that survives - otherwise the sheet comes out undated. -->
+      <div class="print-only print-name" id="print-name"></div>
       <h2 class="print-only print-title" id="print-title"></h2>
       <div id="month-body"></div>
 
@@ -57,7 +61,7 @@
            It lives inside the view, so it disappears with it. -->
       <div class="corner-actions">
         <button class="btn is-small" type="button" id="month-xlsx">הורדת Excel</button>
-        <button class="btn is-small" type="button" id="month-print">הורדת PDF</button>
+        <button class="btn is-small" type="button" id="month-print">הדפסה / PDF</button>
       </div>
     </section>
 
@@ -68,17 +72,19 @@
           <button class="nav-btn" type="button" id="r-prev-month" title="חודש קודם">›</button>
           <span class="month-label" id="r-month-label"></span>
           <button class="nav-btn" type="button" id="r-next-month" title="חודש הבא">‹</button>
+          <button class="link-btn" type="button" id="r-today-btn">היום</button>
         </div>
         <span id="r-seder-filter-slot"></span>
       </div>
+      <div class="print-only print-name" id="r-print-name"></div>
       <h2 class="print-only print-title" id="r-print-title"></h2>
       <div id="report-body"></div>
 
       <!-- Same corner as the month view's, so "where do I download from" has one
            answer everywhere in the plugin. -->
       <div class="corner-actions">
-        <button class="btn is-small" type="button" id="export-xlsx">ייצוא Excel</button>
-        <button class="btn is-small" type="button" id="export-pdf">PDF / הדפסה</button>
+        <button class="btn is-small" type="button" id="export-xlsx">הורדת Excel</button>
+        <button class="btn is-small" type="button" id="export-pdf">הדפסה / PDF</button>
       </div>
     </section>
 
@@ -110,15 +116,34 @@
     </header>
     <div class="panel-body" id="ask-body"></div>
     <footer class="panel-foot">
-      <button class="btn is-primary" type="button" id="ask-ok">החלה</button>
+      <button class="btn is-primary" type="button" id="ask-ok">שמירה</button>
       <button class="btn" type="button" id="ask-cancel">ביטול</button>
     </footer>
+  </div>
+</div>
+
+<!-- The name for a downloaded or printed sheet, asked for on the way out. -->
+<div class="scrim is-hidden" id="name-scrim">
+  <div class="panel name-panel" role="dialog" aria-modal="true" aria-labelledby="name-title">
+    <div class="panel-head"><h2 class="panel-title" id="name-title">מעוניין להזין את שמך?</h2></div>
+    <div class="panel-body">
+      <p class="hint">השם יופיע בראש הדף שיורד או יודפס. אפשר להשאיר ריק.</p>
+      <input type="text" id="name-input" maxlength="60" placeholder="שם">
+      <div class="row-actions name-actions">
+        <button class="btn is-primary" type="button" id="name-ok">המשך</button>
+        <button class="btn" type="button" id="name-skip">בלי שם</button>
+        <button class="btn is-ghost" type="button" id="name-cancel">ביטול</button>
+      </div>
+    </div>
   </div>
 </div>
 
 <script src="js/hebcal.js"></script>
 <script src="js/calc.js"></script>
 <script src="js/model.js"></script>
+<!-- Loaded here as well as in the background page: the tab answers the
+     reminder's tap itself when the background instance is gone. -->
+<script src="js/reminder.js"></script>
 <script src="js/export.js"></script>
 <script src="js/app.js"></script>
 </body>

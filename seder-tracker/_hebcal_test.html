@@ -89,8 +89,19 @@ for (var y4 = 5784; y4 <= 5790; y4++) {
 }
 lines.push('monthDays 5784-5790: ' + (mdBad.length ? mdBad.join(', ') : 'ok'));
 
+// The sweeps above count too: each one that found nothing is a pass, each one
+// that did is a failure. Before this only the anchors reached the tally the
+// test runner reads, and a broken conversion could have printed "3 failures"
+// into a line nobody was looking at.
+var sweeps = [rtFail, badYear.length, badSum.length, badAdu.length, wdBad, mdBad.length];
+var sweepNames = ['round-trip', 'year lengths', 'month sums', 'lo ADU rosh', 'weekday', 'monthDays'];
+var anchorsPass = pass, anchorsFail = fail;
+sweeps.forEach(function (n, i) {
+  if (n) { fail++; lines.push('FAIL  sweep: ' + sweepNames[i]); } else pass++;
+});
 lines.push('');
-lines.push('anchors: ' + pass + ' pass, ' + fail + ' fail');
+lines.push('anchors: ' + anchorsPass + ' ok, ' + anchorsFail + ' bad; sweeps: ' + sweeps.length);
+lines.push(pass + ' pass, ' + fail + ' fail');
 document.getElementById('out').textContent = lines.join('\n');
 </script>
 </body>

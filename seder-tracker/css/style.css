@@ -377,6 +377,8 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
 .chip.s-missing { border-style: dashed; color: var(--color-on-surface-variant); }
 .chip.s-future  { opacity: 0.45; }
 .chip.s-noSeder { opacity: 0.4; }
+/* Before the plugin started keeping score: neither missing nor counted. */
+.chip.s-untracked { opacity: 0.35; border-style: dotted; }
 
 /* --------------------------------------------------------------- tables */
 .tbl { width: 100%; border-collapse: collapse; font-size: 0.9em; }
@@ -403,9 +405,13 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
    out of the A5 width. */
 .tbl.has-notes th, .tbl.has-notes td { padding-inline: 6px; }
 .tbl-a5 .tbl.has-notes th, .tbl-a5 .tbl.has-notes td { padding-inline: 5px; }
+/* Nothing in the month table wraps: when the date did, a row with a note came
+   out twice as tall as its neighbours, and so did every "שבת קודש". A long
+   note makes the table wider, never a row taller - the A5 width is where the
+   table starts, not a wall it has to fold its text against. */
+.tbl-a5 { width: fit-content; min-width: min(148mm, 100%); max-width: 100%; }
+.tbl-a5 .tbl th, .tbl-a5 .tbl td { white-space: nowrap; }
 .tbl .note-col {
-  width: 30%;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.35;
 }
@@ -547,20 +553,6 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
   border-inline-start: 3px solid var(--color-primary);
 }
 
-/* Every dated rule change, so one made months ago is not invisible. Sits under
-   the note that explains the dating rather than in the grid of cards: it is
-   about the same thing the note is about. */
-.sched-changes {
-  max-width: 300mm; margin: 0 auto 14px; box-sizing: border-box;
-  font-size: 0.9em;
-}
-.sched-changes .tbl td { vertical-align: middle; }
-.sched-changes .sched-when { white-space: nowrap; font-weight: 600; width: 1%; }
-.sched-changes .sched-act { width: 1%; text-align: end; }
-
-.btn[disabled] { opacity: 0.45; cursor: default; }
-.btn[disabled]:hover { background: transparent; }
-.btn.is-primary[disabled]:hover { background: var(--color-primary); }
 
 /* Three dropdowns that behave as one field. */
 .date-heb { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
@@ -623,17 +615,6 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
 .hours-tbl input.is-pending { border-color: var(--color-error); }
 .hours-tbl .is-pending-note { color: var(--color-error); margin: 4px 0 0; white-space: normal; }
 
-/* The "different hours for one day" form keeps the old two-column grid: it is a
-   form with one field per seder, not a table of sedarim. */
-.hours-grid {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
-  gap: 8px 8px; align-items: center; margin-bottom: 12px;
-}
-.hours-grid input[type="time"] { width: 100%; box-sizing: border-box; }
-.hours-grid .hg-sep { color: var(--color-on-surface-variant); font-size: 0.9em; }
-.hours-grid .hg-num { display: flex; align-items: center; gap: 6px; }
-.hours-grid .hg-num input { width: 100%; min-width: 0; box-sizing: border-box; }
 
 /* A select worn inside a heading: the card title and the month header both
    carry one, and neither should look like a form has been dropped into it. */
@@ -641,15 +622,6 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
   font: inherit; color: inherit; background: transparent;
   border: 1px solid var(--color-outline); border-radius: var(--radius-pill);
   padding: 1px 8px; max-width: 12em;
-}
-/* The seder's name is a field now, with its removal button beside it. An input
-   left to its own devices claims about twenty characters, which widened the
-   grid's first column past the card; the name column is given a width instead
-   and the field fills it. */
-.hours-grid .hg-name { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.hours-grid .hg-name input {
-  width: 7em; min-width: 0; box-sizing: border-box;
-  font: inherit; font-weight: inherit;
 }
 
 .kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; margin: 0; }
@@ -740,9 +712,76 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
   .app-content { overflow: visible; padding: 0; }
   .card { break-inside: avoid; border: 1px solid var(--color-outline); }
   .print-only { display: block !important; }
+  /* No page margin, so the browser has nowhere to print its own header and
+     footer (the file path, the date, the tab title); the sheet's margin is
+     the padding below instead. */
+  @page { margin: 0; }
+  .app-content { padding: 12mm 14mm; }
+  /* A whole month on one A4 sheet, with room to breathe between the rows. */
+  .tbl-a5 .tbl { font-size: 10pt; }
+  .tbl-a5 .tbl th, .tbl-a5 .tbl td { padding-block: 3px; }
+  .tbl-a5 .tbl .chip { padding-block: 1px; }
+  .tbl-a5 .tbl tr { break-inside: avoid; }
+  /* Paper cannot scroll: a note wider than the sheet folds rather than being
+     cut off at the margin. */
+  .tbl-a5 .tbl td.note-col { white-space: normal; }
 }
 .print-only { display: none; }
 .print-title { margin: 0 0 10px; font-size: 1.1em; text-align: center; }
+/* The name at the head of a printed sheet: on the side, above the title. */
+.print-name { text-align: start; font-size: 1em; font-weight: 600; margin: 0 0 4px; }
+@media print { .field-row { display: none !important; } }
+
+/* ------------------------------------------- narrow tool tabs, small wins */
+/* The tool tab can be 360px wide. The date in the header is already on the
+   month header and the title is the tab's own name; below 560px they give
+   way so the third tab and the help button stay reachable. */
+@media (max-width: 560px) {
+  .topbar { gap: 6px; padding: 0 10px; }
+  .topbar .topbar-subtitle { display: none; }
+  .topbar .topbar-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .tabs { flex-shrink: 0; }
+  .tab { padding: 5px 9px; }
+}
+@media (max-width: 420px) {
+  .topbar .topbar-title { display: none; }
+  /* A 40px chip cannot hold "09:00-13:00"; the outline still says how the
+     day went, and the panel has the hours. */
+  .chip-hours { display: none; }
+}
+/* Fixed in the corner, the download buttons covered the last rows of the
+   calendar and of the summary on anything narrower than a window. */
+@media (max-width: 700px) {
+  .corner-actions { position: static; flex-direction: row; justify-content: center; margin: 12px auto 0; }
+}
+/* The timetable as a stack of small forms rather than a table: at side-panel
+   width the day boxes sat off the edge behind a scrollbar nobody saw. */
+@media (max-width: 600px) {
+  .hours-tbl thead { display: none; }
+  .hours-tbl, .hours-tbl tbody { display: block; width: 100%; }
+  .hours-tbl tr {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+    padding: 8px 0; border-bottom: 1px solid var(--color-outline);
+  }
+  .hours-tbl td { display: block; border: 0; padding: 0; }
+  .hours-tbl td.hg-days { flex-basis: 100%; }
+}
+/* Never narrower than a word or two: the notes column was squeezed to one
+   letter a line beside chips that refuse to shrink. */
+.tbl .note-col { min-width: 9em; }
+
+.welcome { max-width: 210mm; margin: 0 auto 16px; }
+.welcome-card p { margin: 6px 0; }
+
+.legend-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+.legend-chip { width: 9em; flex-shrink: 0; cursor: default; }
+.date-row { margin: 4px 0 10px; }
+.name-panel { max-width: 360px; }
+.name-panel input { width: 100%; box-sizing: border-box; font: inherit; padding: 6px 8px; }
+.name-actions { margin-top: 12px; }
+
+/* Keyboard users see where they are, in the theme's own colour. */
+:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
 
 /* The day a period is shaping. Small on purpose: it has to be noticeable in a
    96px calendar cell without taking room the seder chips need, and it is a

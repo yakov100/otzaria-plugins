@@ -22,6 +22,13 @@
     // card the fields sit in: `sched` is the timetable and `grades` is the
     // lateness table. See setPending().
     pendingEdits: { sched: {}, grades: {} },
+    // The day the screens were last drawn for. The tick compares it with the
+    // clock so a tab left open over midnight moves on with the calendar.
+    today: null,
+    // Sedarim with a punch in flight, so a double tap cannot write twice.
+    punching: {},
+    // The permissions the host granted, from plugin.boot. Null until then.
+    permissions: null,
 
     ready: false
   };
@@ -261,7 +268,7 @@
    * Resolves with the day to write from, or null if the user backed out - and
    * then the caller must write nothing and put the screen back as it was.
    */
-  function askApplyFrom(what, detail) {
+  function askApplyFrom(what, detail, opts) {
     return new Promise(function (resolve) {
       var scrim = $('ask-scrim');
       var body = $('ask-body');
@@ -304,16 +311,32 @@
        * Both lines at once, because both are on screen at once: the user is
        * comparing them, not reading whichever radio happens to be ticked.
        */
+      // What each answer costs. By default the count is of every recorded day
+      // the change would re-judge; a caller with a narrower question - the
+      // removal of one seder counts that seder's records, which it deletes -
+      // hands over its own counter and its own sentence.
+      var counter = opts && opts.count ? opts.count : null;
+      var phrase = opts && opts.phrase ? opts.phrase : null;
+      async function countFrom(from) {
+        if (counter) return counter(from);
+        return from === today ? Model.daysRecordedIn(today, today) : Model.daysRecordedFrom(from);
+      }
+      function sentence(n, from, isNow) {
+        if (phrase) return phrase(n, from, isNow);
+        if (isNow) return n ? 'היום כבר נרשם — החישוב שלו יתעדכן לפי השינוי.' : '';
+        return n ? countPhrase(n) + HE.spFrom + dayLabelYear(from) + HE.spOnward + '. ' + HE.effBody
+                 : 'אין ימים שנרשמו מ' + dayLabelYear(from) + ' ואילך.';
+      }
       async function recount() {
         var seq = ++askSeq;
-        var n = await Model.daysRecordedIn(today, today);
+        var n = await countFrom(today);
         var nowBox = $('ask-now-count');
         var dateBox = $('ask-date-count');
         // The dialog can be closed and reopened while storage is answering, and
         // the boxes this count was asked for are then gone.
         if (seq !== askSeq || !nowBox || !dateBox) return;
         nowBox.className = 'ask-count' + (n ? ' is-warn' : '');
-        nowBox.textContent = n ? 'היום כבר נרשם — החישוב שלו יתעדכן לפי השינוי.' : '';
+        nowBox.textContent = sentence(n, today, true);
         var from = readDate('ask-from');
         if (from === null) {
           dateBox.className = 'ask-count is-warn';
@@ -327,12 +350,10 @@
             '. עד אז נשארים הכללים הנוכחיים.';
           return;
         }
-        var k = await Model.daysRecordedFrom(from);
+        var k = await countFrom(from);
         if (seq !== askSeq || !$('ask-date-count')) return;
         dateBox.className = 'ask-count' + (k ? ' is-warn' : '');
-        dateBox.textContent = k
-          ? countPhrase(k) + HE.spFrom + dayLabelYear(from) + HE.spOnward + '. ' + HE.effBody
-          : 'אין ימים שנרשמו מ' + dayLabelYear(from) + ' ואילך.';
+        dateBox.textContent = sentence(k, from, false);
       }
 
       function close(val) {
@@ -476,7 +497,6 @@
     manyRecorded: 'ימים שנרשמו',
     thereAre: 'יש',
     spFrom: ' מ־',
-    spBefore: ' לפני ',
     spOnward: ' ואילך',
     effBody: 'החישובים שלהם יתעדכנו. מה שנרשם לפני התאריך הזה לא ישתנה.',
     goOn: 'להמשיך?',
@@ -489,6 +509,11 @@
   /** "There is one recorded day" / "There are N recorded days". */
   function countPhrase(n) {
     return n === 1 ? HE.oneRecorded : HE.thereAre + ' ' + n + ' ' + HE.manyRecorded;
+  }
+
+  /** "one day" / "N days", for a sentence that already says what about them. */
+  function daysPhrase(n) {
+    return n === 1 ? 'יום אחד' : n + ' ימים';
   }
 
   // ------------------------------------------------------- month plumbing
@@ -517,9 +542,12 @@
   /**
    * The day whose rules the settings screen is showing.
    *
-   * Reading only. Every field on that screen holds the rule in force on one
-   * day - today when today is in the month on screen, otherwise the first of
-   * it - which is what lets browsing to Av show Av's timetable.
+   * Reading only. Always today, whatever month the calendar is on. It used to
+   * follow the month on screen, so browsing back to Elul in Tishrei showed
+   * Elul's hours and looked as if the settings had been reset - and two notes
+   * above the cards were needed to explain it. Correcting a past month does
+   * not need the screen to be in it: the "from which day" dialog takes any
+   * date.
    *
    * From which day a *change* starts is a different question entirely, and it
    * is put to the user for each change in askApplyFrom(). The answer there is
@@ -529,9 +557,7 @@
    * the month on screen.
    */
   function viewDay() {
-    var keys = monthDayKeys();
-    var t = Hebcal.todayKey();
-    return keys.indexOf(t) >= 0 ? t : keys[0];
+    return Hebcal.todayKey();
   }
 
 
@@ -548,6 +574,11 @@
     var off = Model.isOffDay(dayKey) || Model.sederIdsFor(dayKey).indexOf(sederId) < 0;
     var today = Hebcal.todayKey();
     var status = Calc.statusOf(def, rec, dayKey, today, nowMinutes(), off);
+    // Before the day the plugin started keeping score, a seder nobody recorded
+    // is not "missing" - it was never asked for. Anything actually written on
+    // such a day still stands, whatever the date.
+    var tf = S().trackingFrom;
+    if (status === 'missing' && tf && dayKey < tf) status = 'untracked';
     var evaluation = Calc.evaluate(def, rec || { events: [] },
                                    dayKey === today ? nowMinutes() : null);
     return { def: def, rec: rec, status: status, evaluation: evaluation, dayKey: dayKey, sederId: sederId };
@@ -635,6 +666,9 @@
   async function ensureMonthLoaded() {
     var keys = monthDayKeys();
     await Model.loadRange(keys);
+    // Yesterday too, for the "not recorded yesterday" line under the punch
+    // cards: on the first of a month it lives in the previous storage month.
+    await Model.loadMonth(Hebcal.absoluteToKey(Hebcal.keyToAbsolute(Hebcal.todayKey()) - 1).slice(0, 7));
     // Any seder in this month that was left open and is now over gets its exit
     // written at the official end, before anything is drawn from it.
     await Model.autoClose(keys, Hebcal.todayKey(), nowMinutes());
@@ -668,7 +702,18 @@
     if (!from) return false;
     Model.updateSchedule(from, apply, false);
     await Model.saveSettings();
+    await sayIfLater(from);
     return true;
+  }
+
+  /**
+   * A change dated after today is saved but not on the screen yet - the
+   * fields show today's rules - so with nothing said it looked as if the save
+   * had failed. Said once, when it is saved, rather than left standing above
+   * the cards.
+   */
+  async function sayIfLater(from) {
+    if (from > Hebcal.todayKey()) await toast('השינוי נשמר ויחול מ־' + dayLabelYear(from), 'success');
   }
 
   // ==================================================== unconfirmed edits
@@ -715,6 +760,30 @@
   }
 
   function clearPending(card) { state.pendingEdits[card] = {}; }
+
+  /** Forget what was typed for one seder, in both cards - it has just been removed. */
+  function dropPendingFor(sederId) {
+    var sched = state.pendingEdits.sched, grades = state.pendingEdits.grades, k;
+    for (k in sched) {
+      if (Object.prototype.hasOwnProperty.call(sched, k) &&
+          (k.indexOf(sederId + '.') === 0 || k.indexOf('day:' + sederId + ':') === 0)) delete sched[k];
+    }
+    for (k in grades) {
+      if (Object.prototype.hasOwnProperty.call(grades, k) && k.indexOf(sederId + ':') === 0) delete grades[k];
+    }
+  }
+
+  function hasPendingGrades(sederId) {
+    var p = state.pendingEdits.grades;
+    for (var k in p) {
+      if (Object.prototype.hasOwnProperty.call(p, k) && k.indexOf(sederId + ':') === 0) return true;
+    }
+    return false;
+  }
+
+  function pendingGradesMsg(sederId) {
+    return 'יש שינויים שטרם נשמרו בדרגות של ' + S().sedarim[sederId].label + ' — יש לשמור או לבטל אותם קודם';
+  }
 
   /** The hours one seder would have if what is held now were confirmed. */
   function heldHours(sederId) {
@@ -841,6 +910,10 @@
       if (k.indexOf('day:') === 0) continue;
       var path = k.split('.');
       if (!entry[path[0]]) continue;       // a seder removed since it was typed
+      // A seder switched off keeps its hours on the entry; an edit typed into
+      // them before the ✕ must not land there unseen.
+      var runs = Array.isArray(entry.sedarim) ? entry.sedarim : Model.sederIds();
+      if (runs.indexOf(path[0]) < 0) continue;
       entry[path[0]][path[1]] = p[k];
     }
     for (var j = 0; j < keys.length; j++) {
@@ -851,23 +924,61 @@
     }
   }
 
-  /** Write every held grade edit onto one schedule entry, then put the bands in order. */
-  function applyGradesPending(entry) {
+  /**
+   * The held grade edits, each pinned to the band it was typed against.
+   *
+   * By the band's own name and ceiling as they stood when the field was
+   * edited, not by its position: the same edit is written to every later
+   * dated entry too, and a later entry with a band more or fewer had the
+   * change land on the wrong row.
+   */
+  function gradesPlan() {
     var p = state.pendingEdits.grades;
-    var keys = Object.keys(p), touched = {};
+    var keys = Object.keys(p).sort(), plan = [];
     for (var i = 0; i < keys.length; i++) {
       var a = keys[i].split(':');          // <sederId>:<index>:<field>
-      var g = entry[a[0]] && entry[a[0]].grades;
-      if (!g || !g[+a[1]]) continue;
-      if (a[2] === 'isLate') g[+a[1]].isLate = p[keys[i]];
-      else if (a[2] === 'name') g[+a[1]].name = p[keys[i]];
-      else g[+a[1]].maxMinutes = p[keys[i]];
-      touched[a[0]] = true;
+      var band = (rules()[a[0]] || {}).grades;
+      if (!band || !band[+a[1]]) continue;
+      plan.push({ sid: a[0], index: +a[1], count: band.length,
+                  name: band[+a[1]].name || '', maxMinutes: band[+a[1]].maxMinutes,
+                  field: a[2], value: p[keys[i]] });
+    }
+    return plan;
+  }
+
+  /** The band an edit was typed against, on one entry - or -1 when that entry has no such band. */
+  function findBand(grades, item) {
+    for (var i = 0; i < grades.length; i++) {
+      if ((grades[i].name || '') === item.name && grades[i].maxMinutes == item.maxMinutes) return i;
+    }
+    // Same shape as the table the user was looking at: the position is safe.
+    return grades.length === item.count ? item.index : -1;
+  }
+
+  /** Write the planned grade edits onto one schedule entry, then keep the bands in order. */
+  function applyGradesPlan(entry, plan) {
+    var touched = {};
+    // Located first, written after: an edit to a name or a ceiling would
+    // otherwise change what the next edit on the same band is looking for.
+    var targets = [];
+    for (var i = 0; i < plan.length; i++) {
+      var g = entry[plan[i].sid] && entry[plan[i].sid].grades;
+      targets.push(g ? findBand(g, plan[i]) : -1);
+    }
+    for (var j = 0; j < plan.length; j++) {
+      if (targets[j] < 0) continue;
+      var band = entry[plan[j].sid].grades[targets[j]];
+      if (plan[j].field === 'isLate') band.isLate = plan[j].value;
+      else if (plan[j].field === 'name') band.name = plan[j].value;
+      else band.maxMinutes = plan[j].value;
+      touched[plan[j].sid] = true;
     }
     for (var sid in touched) {
       if (!Object.prototype.hasOwnProperty.call(touched, sid)) continue;
       var grades = entry[sid].grades;
-      // Bands must stay ordered or a lateness could match the wrong one.
+      // Bands must stay ordered or a lateness could match the wrong one. The
+      // table the user edited was checked before the dialog; this guards the
+      // other dated entries the same edit reaches.
       for (var b = 1; b < grades.length - 1; b++) {
         if (grades[b].maxMinutes != null && grades[b - 1].maxMinutes != null &&
             grades[b].maxMinutes <= grades[b - 1].maxMinutes) {
@@ -875,6 +986,34 @@
         }
       }
     }
+  }
+
+  /**
+   * Refuse held ceilings that are not in rising order, naming the band.
+   *
+   * Checked here, on the table the user is looking at, rather than fixed up
+   * silently on write: the dialog used to confirm "עד 5 דק׳" and the table
+   * then showed 11, because the write had bumped it past the band before.
+   */
+  function gradesOrderError() {
+    var plan = gradesPlan(), bySeder = {};
+    for (var i = 0; i < plan.length; i++) bySeder[plan[i].sid] = true;
+    for (var sid in bySeder) {
+      if (!Object.prototype.hasOwnProperty.call(bySeder, sid)) continue;
+      var held = Model.clone((rules()[sid] || {}).grades || []);
+      for (var j = 0; j < plan.length; j++) {
+        if (plan[j].sid !== sid || plan[j].field !== 'maxMinutes') continue;
+        held[plan[j].index].maxMinutes = plan[j].value;
+      }
+      for (var b = 1; b < held.length - 1; b++) {
+        if (held[b].maxMinutes != null && held[b - 1].maxMinutes != null &&
+            held[b].maxMinutes <= held[b - 1].maxMinutes) {
+          return S().sedarim[sid].label + ': דרגה ' + (b + 1) + ' (עד ' + held[b].maxMinutes +
+            ' דק׳) חייבת להיות מעל דרגה ' + b + ' (עד ' + held[b - 1].maxMinutes + ' דק׳)';
+        }
+      }
+    }
+    return null;
   }
 
   /**
@@ -898,10 +1037,17 @@
         }
       }
     }
+    var plan = null;
+    if (card === 'grades') {
+      var orderErr = gradesOrderError();
+      if (orderErr) { await toast(orderErr, 'error'); return; }
+      plan = gradesPlan();
+    }
     var detail = '<ul class="ask-list"><li>' + lines.join('</li><li>') + '</li></ul>';
     var ok = await editRules(
       card === 'sched' ? 'עדכון לוח הזמנים' : 'עדכון דרגות האיחור',
-      card === 'sched' ? applySchedPending : applyGradesPending, detail);
+      card === 'sched' ? applySchedPending : function (entry) { applyGradesPlan(entry, plan); },
+      detail);
     // Backing out leaves everything held exactly as it was, so שמירה can be
     // pressed again with a different date instead of retyping the lot.
     if (!ok) return;
@@ -952,8 +1098,8 @@
       // on: the button stays, since the user is evidently here, but the line
       // says why nothing is expected of it.
       else if (c.status === 'noSeder') meta = 'אין סדר היום';
-      else if (open) meta = 'בפנים מ־' + esc(c.rec.events[c.rec.events.length - 1].t) +
-                            ' · ' + esc(Calc.formatHM(c.evaluation.studyMinutes));
+      else if (open) meta = 'בפנים מ־' + esc(openSince(c.evaluation, c.rec)) +
+                            ' · לימוד ' + esc(Calc.formatHM(c.evaluation.studyMinutes));
       else if (c.evaluation.hasRecord) meta = 'נרשם · לימוד ' + esc(Calc.formatHM(c.evaluation.studyMinutes));
       else meta = 'טרם נרשם';
 
@@ -968,6 +1114,36 @@
         '</div>';
     }
     host.innerHTML = html;
+  }
+
+  /**
+   * The one-time card above the punch bar. A fresh install opens on hours the
+   * user never chose, and nothing said so; this says so, once, and points at
+   * the settings.
+   */
+  function renderWelcome() {
+    var box = $('welcome');
+    if (!box) return;
+    if (S().welcomeSeen) { box.classList.add('is-hidden'); return; }
+    var ids = editIds(), sched = rules(), parts = [];
+    for (var i = 0; i < ids.length; i++) {
+      parts.push(esc(S().sedarim[ids[i]].label) + ' <span class="ltr">' +
+        esc(sched[ids[i]].start) + '–' + esc(sched[ids[i]].end) + '</span>');
+    }
+    box.innerHTML = '<div class="card welcome-card"><h3 class="card-title">ברוכים הבאים לשמירת סדרים</h3>' +
+      '<p>השעות שלמטה הן ברירת מחדל — ' + parts.join(', ') + ', בימים ' + esc(weekDaysLabel(sched)) +
+      '. כדאי להתאים אותן לכולל שלך.</p>' +
+      '<p class="hint">ימים שלפני ' + esc(dayLabelYear(S().trackingFrom || Hebcal.todayKey())) +
+      ' (יום ההתקנה) אינם נספרים; את תאריך תחילת המעקב אפשר לשנות בהגדרות.</p>' +
+      '<div class="row-actions"><button class="btn is-primary is-small" type="button" id="welcome-settings">לעדכון בהגדרות</button>' +
+      '<button class="btn is-small" type="button" id="welcome-ok">זה נכון, סגור</button></div></div>';
+    box.classList.remove('is-hidden');
+  }
+
+  function weekDaysLabel(sched) {
+    var days = sched.weekDays || [];
+    if (!days.length) return 'ללא ימי לימוד';
+    return days.map(function (w) { return DOW_SHORT[w] + '׳'; }).join(' ');
   }
 
   /**
@@ -1054,7 +1230,7 @@
       case 'early': return 'יציאה מוקדמת ' + Calc.formatDeficit(v.earlyLeaveMinutes);
       // The same words the punch card uses, so the chip and the button that
       // made it do not describe the same seder differently.
-      case 'open':  return 'בפנים מ־' + Calc.toHHMM(v.firstIn) +
+      case 'open':  return 'בפנים מ־' + openSince(v, null) +
                            ' · לימוד ' + Calc.formatHM(v.studyMinutes);
       default:      return 'סדר מלא · לימוד ' + Calc.formatHM(v.studyMinutes);
     }
@@ -1116,10 +1292,32 @@
    * day that was both used to leave the gap with nothing at all to show it.
    */
   function timeRangeHtml(v) {
-    if (v.firstIn == null) return '';
+    // The stretches inside the seder's hours, like the report: a stray pair
+    // punched before the seder made the chip say 07:00 while the report said
+    // 10:00 for the same day. A record with nothing inside the hours keeps
+    // its raw times - they are the only clue to what was punched by mistake.
+    var segs = v.presence || [];
+    var first = segs.length ? segs[0][0] : v.firstIn;
+    var last = segs.length ? segs[segs.length - 1][1] : v.lastOut;
+    if (first == null) return '';
     var sep = v.outsideMinutes ? '<i class="rng-cut"></i>' : '–';
-    if (v.open) return esc(Calc.toHHMM(v.firstIn)) + sep + ' ';
-    return esc(Calc.toHHMM(v.firstIn)) + sep + esc(Calc.toHHMM(v.lastOut));
+    var open = segs.length ? v.presenceOpen : v.open;
+    if (open || last == null) return esc(Calc.toHHMM(first)) + sep + ' ';
+    return esc(Calc.toHHMM(first)) + sep + esc(Calc.toHHMM(last));
+  }
+
+  /**
+   * When the sitting now under way began, inside the seder's hours - or the
+   * raw arrival while it has not reached them yet. The punch card and the
+   * chip both say "בפנים מ־" and used to name different times for the same
+   * seder: the card the last arrival, the chip the first.
+   */
+  function openSince(v, rec) {
+    var segs = v.presence || [];
+    if (v.presenceOpen && segs.length) return Calc.toHHMM(segs[segs.length - 1][0]);
+    var evs = (rec && rec.events) || [];
+    if (evs.length) return evs[evs.length - 1].t;
+    return v.firstIn == null ? '' : Calc.toHHMM(v.firstIn);
   }
 
   /**
@@ -1155,6 +1353,7 @@
       case 'missing': return 'חסר רישום';
       case 'absent': return 'חיסור';
       case 'noSeder': return 'אין סדר';
+      case 'untracked': return 'לפני המעקב';
       default: return 'נרשם';
     }
   }
@@ -1281,6 +1480,7 @@
     $('month-label').textContent = label;
     $('print-title').textContent = 'שמירת סדרים · ' + label;
     renderPunchBar();
+    renderWelcome();
     var entries = monthEntries();
     $('month-body').innerHTML = S().viewMode === 'calendar'
       ? renderCalendar(entries) : renderTable(entries);
@@ -1289,6 +1489,11 @@
   // ========================================================== detail panel
   function renderPanel() {
     if (!state.panel) return;
+    // What is typed in the note box survives a redraw: the tick, and a change
+    // written elsewhere, redraw the panel under the user's hands.
+    var prevNote = $('seder-note');
+    var draft = prevNote ? prevNote.value : null;
+    var noteFocused = !!prevNote && document.activeElement === prevNote;
     var c = cellData(state.panel.dayKey, state.panel.sederId);
     var lbl = dayLabels(c.dayKey);
     var h = Hebcal.hebrewOf(c.dayKey);
@@ -1360,7 +1565,9 @@
         '<input type="time" id="new-out" value="' + esc(suggestOut) + '">' +
         '<button class="btn is-small is-primary" type="button" id="add-seg">שמירה</button>' +
         '</div>' +
-        '<div class="hint">אפשר להשאיר את שעת היציאה ריקה אם עדיין לא יצאת.</div>';
+        (c.dayKey === Hebcal.todayKey()
+          ? '<div class="hint">אפשר להשאיר את שעת היציאה ריקה אם עדיין לא יצאת.</div>'
+          : '<div class="hint">ביום שעבר צריך גם שעת יציאה; כניסה בלי יציאה נסגרת מאליה בשעת סיום הסדר.</div>');
     }
     if (v.errors.length) {
       html += '<div class="warn">' + esc(v.errors.join(' · ')) + '</div>';
@@ -1413,6 +1620,11 @@
       '</div></div>';
 
     $('panel-body').innerHTML = html;
+    var storedNote = (c.rec && c.rec.note) || '';
+    if (draft != null && draft !== storedNote) {
+      var box = $('seder-note');
+      if (box) { box.value = draft; if (noteFocused) box.focus(); }
+    }
   }
 
   function row(k, v) {
@@ -1423,10 +1635,27 @@
     state.panel = { dayKey: dayKey, sederId: sederId };
     $('scrim').classList.remove('is-hidden');
     renderPanel();
+    // Keyboard users land inside the panel, not on the page behind it.
+    var close = $('panel-close');
+    if (close && close.focus) close.focus();
   }
-  function closePanel() {
+  /**
+   * Close the panel, keeping a note that was typed and not saved. What is in
+   * the box is what the user meant, and losing it to a click on the dark area
+   * was the easiest way to lose work here.
+   */
+  async function closePanel() {
+    var p = state.panel;
+    var box = $('seder-note');
     state.panel = null;
     $('scrim').classList.add('is-hidden');
+    if (!p || !box) return;
+    var stored = (Model.sederRecord(p.dayKey, p.sederId) || {}).note || '';
+    var typed = box.value;
+    if (typed === stored) return;
+    await Model.updateSeder(p.dayKey, p.sederId, function (s) { s.note = typed; });
+    await toast('ההערה נשמרה', 'success');
+    if (state.view === 'month') await renderMonth();
   }
 
   /** Flat event list -> segment pairs. A trailing entry has outT null. */
@@ -1506,12 +1735,25 @@
 
   async function mutateEvents(fn) {
     var p = state.panel;
-    await Model.updateSeder(p.dayKey, p.sederId, function (s) {
-      s.events = s.events || [];
-      fn(s.events, s);
-    });
-    renderPanel();
+    try {
+      await Model.updateSeder(p.dayKey, p.sederId, function (s) {
+        s.events = s.events || [];
+        fn(s.events, s);
+      });
+    } catch (err) {
+      // Nothing landed. Redraw from what is stored, then let the error surface.
+      try { await Model.loadMonth(p.dayKey.slice(0, 7)); } catch (e2) { /* surfaced by the caller */ }
+      if (state.panel) renderPanel();
+      if (state.view === 'month') await renderMonth();
+      throw err;
+    }
+    // The month first, the panel after it. Drawing the month runs the automatic
+    // close over the day, and a panel drawn before that showed an open segment
+    // the plugin had just closed - its "סגירת המקטע" then wrote a second exit
+    // over the first.
     if (state.view === 'month') await renderMonth();
+    else await Model.autoClose([p.dayKey], Hebcal.todayKey(), nowMinutes());
+    if (state.panel) renderPanel();
   }
 
   // ========================================================== report view
@@ -1669,7 +1911,7 @@
       var cells = dayCells(e, i);
       for (var s = 0; s < cells.length; s++) {
         var c = cells[s];
-        if (c.status === 'noSeder' || c.status === 'future') continue;
+        if (c.status === 'noSeder' || c.status === 'future' || c.status === 'untracked') continue;
         if (!matchesFilter(c)) continue;
         rows.push(c);
       }
@@ -1739,22 +1981,7 @@
     var s = S();
     var stats = await Model.dataStats();
     var undoAt = await Model.hasUndo();
-    var firstOfMonth = monthDayKeys()[0];
     var sched = rules();
-    var monthName = Hebcal.monthLabel(kind(), state.ptr.year, state.ptr.month);
-    // What the sentences about a change say. The month's name is about the
-    // screen; a change starts on a day, which is not always its first.
-    var fromName = dayLabels(viewDay()).full;
-    // The rules are dated. Editing them while looking at a past month is a
-    // legitimate thing to do - correcting a mistake - but it is not what the
-    // user usually means, so it is called out rather than left to be noticed.
-    var isPast = firstOfMonth < Hebcal.monthDays(kind(),
-      Hebcal.monthOf(kind(), Hebcal.todayKey()).year,
-      Hebcal.monthOf(kind(), Hebcal.todayKey()).month)[0];
-    var scopeNote =
-      (isPast ? '<div class="scope-note is-past"><span class="scope-icon" aria-hidden="true">◷</span>' +
-        '<span><strong>אתה צופה בחודש שעבר.</strong> השדות כאן מציגות את הכללים שהיו בתוקף ב' +
-        esc(fromName) + '. כל שינוי ישאל אותך תחילה מאיזה יום הוא יחול.</span></div>' : '');
     // Cards in a grid row share a height, so a row only looks right when the
     // cards in it carry comparable weight. The previous split had a card with a
     // single dropdown standing beside a ten-row form, and the stretch turned
@@ -1763,7 +1990,7 @@
     // categories, the timetable splits from the per-day exceptions, and the two
     // grade tables - identical by construction - sit together with the holiday
     // ranges, which run to about the same depth.
-    var html = scopeNote + '<div class="settings-grid">';
+    var html = '<div class="settings-grid">';
 
     // -- the timetable, full width -----------------------------------------
     // One row per seder rather than three, and the full width of the page to
@@ -1802,8 +2029,8 @@
     if (ids.length < Model.MAX_SEDARIM) {
       html += '<div class="row-center"><button class="link-btn" type="button" id="add-seder">הוספת סדר</button></div>';
     }
-    html += '<div class="hint">הסרת סדר אינה מוחקת דבר — היא חלה מ־' + esc(fromName) +
-      ' ואילך, וחודשים קודמים ממשיכים להציג אותו על כל מה שנרשם בו.</div>' +
+    html += '<div class="hint">הסרת סדר (✕) שואלת מאיזה יום היא חלה. מאותו יום הסדר ורישומיו יורדים מהלוח; ' +
+      'הימים שלפניו ממשיכים להציג אותו על כל מה שנרשם בו.</div>' +
       '</div>';
 
     html += '<div class="card"><h3 class="card-title">שעות שונות ליום מסוים</h3>' +
@@ -1829,7 +2056,15 @@
         '><span>להזכיר בתוך אוצריא כשסדר התחיל וטרם נרשמה הגעה</span></label>' +
       '</div>' +
       '<div class="hint">התזכורת מופיעה פעם אחת לכל סדר, ורק כשהסדר כבר התחיל וטרם נרשם בו דבר. ' +
-      'היא נשענת על ההרשאה "הרצה ברקע" — אם היא כבויה בהגדרות התוסף באוצריא, לא תופיע תזכורת.</div>' +
+      'היא נשענת על ההרשאה "הרצה ברקע" של התוסף באוצריא.</div>' +
+      // Read off what the host granted at boot, so the reason there is no
+      // reminder is on the screen that promises one.
+      (state.permissions && state.permissions.indexOf('app.run_on_startup') < 0
+        ? '<div class="warn">ההרשאה "הרצה ברקע" כבויה כרגע, ולכן התזכורת לא תופיע. להדלקה: תוספים ← שמירת סדרים ← הרשאות.</div>'
+        : '') +
+      '<div class="sub-label">תחילת המעקב</div>' +
+      '<div class="hint">ימים שלפני התאריך הזה אינם נספרים כרישומים חסרים.</div>' +
+      '<div class="date-row">' + datePicker('set-tracking', s.trackingFrom || '') + '</div>' +
       '<div class="sub-label">מה יופיע בסיכום החודשי</div>' +
       '<div class="check-grid is-wide">' + categoryBoxes() + '</div></div>';
 
@@ -1837,7 +2072,7 @@
     html += '<div class="card"><h3 class="card-title">נתונים, גיבוי ושחזור</h3>' +
       '<div class="card-sub">הגיבוי כולל את כל הרישומים, ההגדרות, הדרגות והימים ללא סדר.</div>' +
       '<dl class="kv">' +
-      row('חודשים שמורים', stats.months) +
+      row('חודשים שמורים', stats.months == null ? '—' : stats.months) +
       row('גיבוי אחרון', stats.lastBackupAt ? shortDate(stats.lastBackupAt) : 'טרם נעשה') +
       '</dl>' +
       '<div class="row-actions" style="margin-top:10px">' +
@@ -2047,20 +2282,22 @@
 
     html += '<select data-part="d">';
     for (var d = 1; d <= 30; d++) {
-      html += '<option value="' + d + '"' + (dayKey && d === h.day ? ' selected' : '') + '>' +
+      html += '<option value="' + d + '"' + (d === h.day ? ' selected' : '') + '>' +
         esc(Hebcal.gematria(d)) + '</option>';
     }
     html += '</select><select data-part="m">';
     // Month numbering shifts in a leap year, so the list is rebuilt per year
     // by the change handler; this is the initial fill.
-    html += hebMonthOptions(dayKey ? h.year : thisYear, dayKey ? h.month : 1);
+    // An empty picker opens on today's month and day, not on Tishrei: the
+    // period being typed is almost always this month's or next month's.
+    html += hebMonthOptions(dayKey ? h.year : thisYear, h.month);
     html += '</select><select data-part="y">';
     for (var y = thisYear - 2; y <= thisYear + 2; y++) {
       html += '<option value="' + y + '"' + ((dayKey ? h.year : thisYear) === y ? ' selected' : '') + '>' +
         esc(Hebcal.hebrewYearLabel(y)) + '</option>';
     }
     html += '</select>';
-    if (!dayKey) html += '<label class="date-none"><input type="checkbox" data-part="none" checked><span>ריק</span></label>';
+    if (!dayKey) html += '<label class="date-none"><input type="checkbox" data-part="none" checked><span>ללא תאריך</span></label>';
     return html + '</span>';
   }
 
@@ -2082,13 +2319,24 @@
    * safe by construction instead of safe by remembering to escape.
    */
   function fillMonthOptions(sel, year) {
-    var keep = +sel.value;
+    // Kept by name, not by number: a leap year pushes Nisan onward by one, so
+    // keeping the number turned Elul into Av the moment the year changed. Adar
+    // is the one name that changes with the year - a regular year's Adar and a
+    // leap year's Adar II (Purim's month) stand in for each other.
+    var keepName = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent : '';
+    function sameMonth(a, b) {
+      if (a === b) return true;
+      var adar = { 'אדר': 1, 'אדר ב׳': 1 };
+      if (adar[a] && adar[b]) return true;
+      return a === 'אדר א׳' && b === 'אדר';
+    }
     sel.textContent = '';
+    var chosen = false;
     for (var m = 1; m <= Hebcal.monthsInYear(year); m++) {
       var o = document.createElement('option');
       o.value = String(m);
       o.textContent = Hebcal.monthName(year, m);
-      if (m === keep) o.selected = true;
+      if (!chosen && sameMonth(keepName, o.textContent)) { o.selected = true; chosen = true; }
       sel.appendChild(o);
     }
   }
@@ -2148,8 +2396,8 @@
   function periodsCard() {
     var list = Model.periodList();
     var today = Hebcal.todayKey();
-    var past = list.filter(function (p) { return p.to < today || p.hidden; });
-    var live = list.filter(function (p) { return !(p.to < today || p.hidden); });
+    var past = list.filter(function (p) { return p.to < today; });
+    var live = list.filter(function (p) { return p.to >= today; });
     var html = '<div class="card"><h3 class="card-title">תקופות</h3>' +
       '<div class="card-sub">טווח תאריכים שהזמנים בו שונים - זמן אלול, בין הזמנים, ' +
       'שבוע של שמחה. הטווח כולל את שני התאריכים, ואפשר לקבוע גם תאריכים שכבר עברו.</div>';
@@ -2254,6 +2502,8 @@
    * page they were looking at rather than a different report.
    */
   async function exportMonthXlsx() {
+    var name = await askName();
+    if (name === null) return;
     await ensureMonthLoaded();
     var e = monthEntries();
     var head = ['תאריך עברי', 'תאריך לועזי', 'יום'];
@@ -2261,7 +2511,7 @@
       var lbl = S().sedarim[e.ids[s]].label;
       head.push(lbl, lbl + ' — פירוט');
     }
-    var rows = [head];
+    var rows = name ? [[name], head] : [head];
 
     for (var i = 0; i < e.keys.length; i++) {
       var k = e.keys[i];
@@ -2307,10 +2557,13 @@
   }
 
   async function exportXlsx() {
+    var name = await askName();
+    if (name === null) return;
     await ensureMonthLoaded();
     var s = summarizeMonth();
 
-    var summary = [['סיכום שמירת סדרים'], [Hebcal.monthLabel(kind(), state.ptr.year, state.ptr.month)], []];
+    var summary = (name ? [[name]] : []).concat(
+      [['סיכום שמירת סדרים'], [Hebcal.monthLabel(kind(), state.ptr.year, state.ptr.month)], []]);
     var head = ['קטגוריה'];
     for (var hi = 0; hi < s.entries.ids.length; hi++) {
       head.push(S().sedarim[s.entries.ids[hi]].label);
@@ -2407,13 +2660,53 @@
                 ok ? 'success' : 'error');
   }
 
+  /**
+   * "מעוניין להזין את שמך?" - asked on the way to a download or a print, so
+   * the sheet that leaves the plugin says whose it is. Remembered for next
+   * time and offered back; left empty, the sheet stays anonymous. Not shown
+   * anywhere on screen. Resolves with the name ('' for none) or null when
+   * the user backs out.
+   */
+  function askName() {
+    return new Promise(function (resolve) {
+      var scrim = $('name-scrim'), input = $('name-input');
+      input.value = S().reporterName || '';
+      function close(val) {
+        scrim.classList.add('is-hidden');
+        $('name-ok').onclick = null; $('name-skip').onclick = null; $('name-cancel').onclick = null;
+        input.onkeydown = null; scrim.onmousedown = null; askCancel = null;
+        resolve(val);
+      }
+      async function accept() {
+        var name = input.value.trim();
+        if (name !== (S().reporterName || '')) { S().reporterName = name; await Model.saveSettings(); }
+        close(name);
+      }
+      $('name-ok').onclick = accept;
+      $('name-skip').onclick = function () { close(''); };
+      $('name-cancel').onclick = function () { close(null); };
+      input.onkeydown = function (e) { if (e.key === 'Enter') { e.preventDefault(); accept(); } };
+      scrim.onmousedown = function (e) { if (e.target === scrim) close(null); };
+      askCancel = function () { close(null); };
+      scrim.classList.remove('is-hidden');
+      input.focus();
+      input.select();
+    });
+  }
+
+  /** The name at the head of both printable views. */
+  function setPrintName(name) {
+    $('print-name').textContent = name || '';
+    $('r-print-name').textContent = name || '';
+  }
+
   async function exportPdf() {
-    // Deliberately not using ui.exportPdf / ui.print: both land in 0.9.97, and
-    // calling them would force minAppVersion up to a release that does not
-    // exist yet, making the plugin uninstallable for every real user today.
-    // The browser's own print dialog reaches the same place - "Print to PDF"
-    // produces the file - and works on every supported version.
-    // Worth revisiting once 0.9.97 ships.
+    var name = await askName();
+    if (name === null) return;
+    setPrintName(name);
+    // The browser's own print dialog: "Print to PDF" produces the file. The
+    // host's ui.exportPdf / ui.print exist from 0.9.97 - which minAppVersion
+    // now is - and would write a file without the dialog; not adopted yet.
     try {
       window.print();
     } catch (e) {
@@ -2467,6 +2760,14 @@
   }
 
   // ================================================================ wiring
+  /** The tracking-start picker on the settings screen, saved as it is changed. */
+  async function saveTracking() {
+    var v = readDate('set-tracking');
+    if (v === null) { await toast('התאריך אינו קיים בשנה זו', 'error'); return; }
+    S().trackingFrom = v || null;
+    await Model.saveSettings();
+  }
+
   function setView(v) {
     state.view = v;
     var tabs = $('view-tabs').querySelectorAll('.tab');
@@ -2523,6 +2824,7 @@
     $('r-prev-month').addEventListener('click', function () { shiftMonth(-1); });
     $('r-next-month').addEventListener('click', function () { shiftMonth(1); });
     $('today-btn').addEventListener('click', gotoToday);
+    $('r-today-btn').addEventListener('click', gotoToday);
 
     $('view-mode').addEventListener('click', async function (e) {
       var b = e.target.closest('.seg-btn');
@@ -2540,32 +2842,24 @@
       var punch = e.target.closest('[data-punch]');
       if (punch && !punch.disabled) {
         var pid = punch.getAttribute('data-punch');
-        var today = Hebcal.todayKey();
-        var prec = Model.sederRecord(today, pid);
-        // Arriving is the tap worth a second look: after the seder has ended,
-        // or hours before it starts, the most likely explanation is the wrong
-        // button. Leaving never asks - a wrong "out" is just an extra row.
-        // A tap always writes the clock, so a record already standing later
-        // than the clock would make the day non-chronological - every total on
-        // it turns to nonsense, and there is nothing in the panel that reads as
-        // the cause. It only happens after an hour was typed in by hand, so the
-        // fix is to say so and send the user to that row.
-        var pevs = (prec && prec.events) || [];
-        var pLast = pevs.length ? pevs[pevs.length - 1] : null;
-        if (pLast && nowMinutes() < Calc.toMinutes(pLast.t)) {
-          await toast('הרישום האחרון היום הוא ' + pLast.t + ', מאוחר מהשעה הנוכחית. יש לתקן אותו בפרטי הסדר.', 'error');
-          return;
+        // One tap at a time per seder. Two taps in the same instant both read
+        // "not open" and both wrote an arrival; a tap while the confirm dialog
+        // was up did the same.
+        if (state.punching[pid]) return;
+        state.punching[pid] = true;
+        punch.disabled = true;
+        try {
+          await punchSeder(pid, Hebcal.todayKey());
+        } finally {
+          delete state.punching[pid];
+          punch.disabled = false;
         }
-        if (!(prec && Calc.isOpen(prec.events))) {
-          var pdef = Model.defFor(pid, today);
-          var now = nowMinutes(), ps = Calc.toMinutes(pdef.start), pe = Calc.toMinutes(pdef.end);
-          var why = null;
-          if (now > pe) why = pdef.label + ' הסתיים ב־' + pdef.end + '.';
-          else if (now < ps - 60) why = pdef.label + ' מתחיל רק ב־' + pdef.start + '.';
-          if (why && !(await confirmDialog('מחוץ לשעות הסדר', why + ' לרשום הגעה בכל זאת?'))) return;
-        }
-        await Model.punch(today, pid, nowHHMM());
-        await renderMonth();
+        return;
+      }
+      if (e.target.id === 'welcome-ok' || e.target.id === 'welcome-settings') {
+        S().welcomeSeen = true;
+        await Model.saveSettings();
+        if (e.target.id === 'welcome-settings') setView('settings'); else renderWelcome();
         return;
       }
       var chip = e.target.closest('.chip[data-day]');
@@ -2574,11 +2868,71 @@
 
     $('export-xlsx').addEventListener('click', exportXlsx);
     $('export-pdf').addEventListener('click', exportPdf);
+    wirePanelAndSettings();
+  }
+
+  /** The הגעתי / יצאתי tap for one seder. */
+  async function punchSeder(pid, today) {
+    var prec = Model.sederRecord(today, pid);
+    // Arriving is the tap worth a second look: after the seder has ended,
+    // or hours before it starts, the most likely explanation is the wrong
+    // button. Leaving never asks - a wrong "out" is just an extra row.
+    // A tap always writes the clock, so a record already standing later
+    // than the clock would make the day non-chronological - every total on
+    // it turns to nonsense, and there is nothing in the panel that reads as
+    // the cause. It only happens after an hour was typed in by hand, so the
+    // fix is to say so and send the user to that row.
+    var pevs = (prec && prec.events) || [];
+    var pLast = pevs.length ? pevs[pevs.length - 1] : null;
+    if (pLast && nowMinutes() < Calc.toMinutes(pLast.t)) {
+      await toast('הרישום האחרון היום הוא ' + pLast.t + ', מאוחר מהשעה הנוכחית. יש לתקן אותו בפרטי הסדר.', 'error');
+      return;
+    }
+    if (!(prec && Calc.isOpen(prec.events))) {
+      var pdef = Model.defFor(pid, today);
+      var now = nowMinutes(), ps = Calc.toMinutes(pdef.start), pe = Calc.toMinutes(pdef.end);
+      var why = null;
+      if (now > pe) why = pdef.label + ' הסתיים ב־' + pdef.end + '.';
+      else if (now < ps - 60) why = pdef.label + ' מתחיל רק ב־' + pdef.start + '.';
+      if (why) {
+        // Asked directly rather than through confirmDialog: "not confirmed"
+        // and "could not ask" (another dialog is up) are different answers,
+        // and the second one used to end in silence.
+        var res = await Otzaria.call('ui.showConfirm', { title: 'מחוץ לשעות הסדר', content: why + ' לרשום הגעה בכל זאת?' });
+        if (!res || !res.success) { await toast('לא ניתן היה לשאול, והרישום לא נעשה. נסו שוב.', 'error'); return; }
+        if (!(res.data && res.data.confirmed)) return;
+      }
+    }
+    try {
+      await Model.punch(today, pid, nowHHMM());
+    } catch (err) {
+      // Nothing landed. Redraw from what is stored, then let the error surface.
+      try { await Model.loadMonth(today.slice(0, 7)); } catch (e2) { /* surfaced below */ }
+      await renderMonth();
+      throw err;
+    }
+    await renderMonth();
+    // Said back, with the undo riding on the message itself: a tap on it
+    // takes the punch back while it is still the last thing written.
+    var after = Model.sederRecord(today, pid);
+    var last = after && after.events && after.events[after.events.length - 1];
+    if (last) {
+      await Otzaria.call('ui.showSuccess', {
+        message: (last.k === 'in' ? 'נרשמה הגעה ב־' : 'נרשמה יציאה ב־') + last.t + ' · לחצו לביטול',
+        tapPayload: { kind: 'undo', dayKey: today, sederId: pid, k: last.k, t: last.t }
+      });
+    }
+  }
+
+  /** The rest of the page: the month's export buttons, the day panel, the settings screen. */
+  function wirePanelAndSettings() {
     $('month-xlsx').addEventListener('click', exportMonthXlsx);
     $('month-print').addEventListener('click', exportPdf);
 
     $('panel-close').addEventListener('click', closePanel);
-    $('scrim').addEventListener('click', function (e) { if (e.target === $('scrim')) closePanel(); });
+    // On mousedown, and only when it began on the dark area: a text selection
+    // dragged out of the note box and released outside used to close the panel.
+    $('scrim').addEventListener('mousedown', function (e) { if (e.target === $('scrim')) closePanel(); });
     document.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;
       // The "from when" dialog sits on top of everything, so Escape is its.
@@ -2678,12 +3032,23 @@
         var closeT = $('new-out').value;
         if (!closeT) { await toast('יש להזין שעת יציאה', 'error'); return; }
         var recOpen = Model.sederRecord(state.panel.dayKey, state.panel.sederId);
-        var lastIn = recOpen.events[recOpen.events.length - 1].t;
-        if (Calc.toMinutes(closeT) < Calc.toMinutes(lastIn)) {
-          await toast('שעת היציאה מוקדמת משעת הכניסה (' + lastIn + ')', 'error');
+        var segsOpen = segmentsOf((recOpen && recOpen.events) || []);
+        var lastSeg = segsOpen.length ? segsOpen[segsOpen.length - 1] : null;
+        // The panel can be behind the record: a past day's open arrival is
+        // closed by the plugin the moment the month is drawn. Pushing an exit
+        // regardless wrote a second one, and a third came from the next close.
+        if (!lastSeg || lastSeg.outT) {
+          await toast('המקטע כבר נסגר', 'error');
+          renderPanel();
           return;
         }
-        await mutateEvents(function (evts) { evts.push({ k: 'out', t: closeT }); });
+        if (Calc.toMinutes(closeT) < Calc.toMinutes(lastSeg.inT)) {
+          await toast('שעת היציאה מוקדמת משעת הכניסה (' + lastSeg.inT + ')', 'error');
+          return;
+        }
+        lastSeg.outT = closeT;
+        lastSeg.outAuto = false;
+        await saveSegments(segsOpen);
       } else if (t.hasAttribute && t.hasAttribute('data-del-seg')) {
         var segIdx = +t.getAttribute('data-del-seg');
         var recDel = Model.sederRecord(state.panel.dayKey, state.panel.sederId);
@@ -2714,7 +3079,9 @@
     body.addEventListener('keydown', function (e) {
       if (e.key !== 'Enter') return;
       var t = e.target;
-      if (!t.matches || !t.matches('input')) return;
+      // Only the row being typed. Enter in the time of an existing row used to
+      // submit the suggestion row as well, adding a segment nobody asked for.
+      if (!t.matches || !t.matches('#new-in, #new-out')) return;
       var btn = $('add-seg') || $('close-seg');
       if (btn) { e.preventDefault(); btn.click(); }
     });
@@ -2746,24 +3113,6 @@
     });
   }
 
-  /**
-   * Copy the rules now in force backwards over the whole history.
-   *
-   * Rewriting months that were already recorded is the one thing here that can
-   * change numbers the user has already seen, so it is never a side effect of
-   * editing a field - it is its own button, and it says how much it will touch.
-   */
-  /**
-   * Take the day the edits start from, having said what it will reach.
-   *
-   * A day in the middle of a month usually has days already filled in after it,
-   * and a change starting there re-judges every one of them - the lateness, the
-   * grade, the minutes counted. That is often exactly what is wanted, and it is
-   * never something to find out afterwards, so it is said before the first edit
-   * rather than in front of each one. Asked once per day chosen: the answer is
-   * about the day, and repeating it at every keystroke would train the user to
-   * click through it.
-   */
   /**
    * Read the period form and store it, as a new period or over an existing one.
    *
@@ -2818,7 +3167,7 @@
     // is exactly the point, and it is never something to find out afterwards.
     var recorded = await Model.daysRecordedIn(from, to);
     if (recorded) {
-      var body = HE.perAffects + countPhrase(recorded).replace(HE.thereAre + ' ', '') +
+      var body = HE.perAffects + daysPhrase(recorded) +
         HE.perRejudge + BR + (noSeder ? '' : HE.perKeep + BR) + HE.goOn;
       if (!(await confirmDialog('תקופה על ימים שנרשמו', body))) return;
     }
@@ -2874,7 +3223,7 @@
     var recorded = await Model.daysRecordedIn(p.from, p.to);
     var body = 'התקופה "' + (p.label || rangeLabel(p)) + '" תימחק, והימים שבה יחזרו ' +
       'לנהוג לפי ההגדרות הרגילות.';
-    if (recorded) body += BR + HE.perAffects + countPhrase(recorded).replace(HE.thereAre + ' ', '') +
+    if (recorded) body += BR + HE.perAffects + daysPhrase(recorded) +
       HE.perRejudge;
     if (!(await confirmDialog('מחיקת תקופה', body + BR + HE.goOn))) return;
     Model.removePeriod(id);
@@ -2894,6 +3243,10 @@
       // rather than always hitting the first button on the page.
       var card = t.closest('.card');
       if (!card) return;
+      // Let the field commit first. Enter arrives before the field's own
+      // change event, so the value just typed was not yet held when the dialog
+      // opened - the dialog listed one change and the save wrote two.
+      if (t.blur) t.blur();
       // The card's own שמירה first, when there is something waiting in it:
       // Enter in a field means "I am done with this", and what that commits is
       // the edits, not the form at the bottom of the card.
@@ -2955,6 +3308,9 @@
         await renderSettings();
       } else if (t.hasAttribute && t.hasAttribute('data-gadd')) {
         var sid = t.getAttribute('data-gadd');
+        // Held edits are keyed by row; adding or removing a row would move
+        // them onto the wrong band. They are settled first.
+        if (hasPendingGrades(sid)) { await toast(pendingGradesMsg(sid), 'error'); return; }
         await editRules('הוספת דרגה — ' + S().sedarim[sid].label,
           function (entry) {
             var g = entry[sid].grades;
@@ -2966,14 +3322,22 @@
       } else if (t.hasAttribute && t.hasAttribute('data-gdel')) {
         var sid2 = t.getAttribute('data-gdel');
         var gi2 = +t.getAttribute('data-gi');
+        if (hasPendingGrades(sid2)) { await toast(pendingGradesMsg(sid2), 'error'); return; }
         var goner = rules()[sid2].grades[gi2];
+        var goneAt = { sid: sid2, index: gi2, count: rules()[sid2].grades.length,
+                       name: goner.name || '', maxMinutes: goner.maxMinutes };
         // Bands decide how every recorded lateness is classified, so removing
         // one is not a typo-level edit - which is why the dialog that asks from
         // when it applies also names the band going away.
         await editRules('מחיקת דרגה — ' + S().sedarim[sid2].label,
           function (entry) {
             var gl = entry[sid2].grades;
-            gl.splice(gi2, 1);
+            // The same band on every entry this reaches, found by what it is
+            // rather than where it sits: a later entry with a band more used
+            // to lose its neighbour instead.
+            var at = findBand(gl, goneAt);
+            if (at < 0) return;
+            gl.splice(at, 1);
             // Whatever moved into first place is now the grace band.
             if (gl.length) gl[0].isLate = false;
           },
@@ -2983,28 +3347,61 @@
         // Checked before the dialog rather than after it: asking from when a
         // seder is added and only then saying there is no room for one is a
         // question that was never worth answering.
-        if (!Model.freeSederId()) { await toast('אפשר עד ' + Model.MAX_SEDARIM + ' סדרים', 'error'); return; }
+        // Room is "fewer than four running", not "a free id": a seder switched
+        // off keeps its id, and the check on ids refused to switch it back on.
+        if (Model.sederIdsOfPeriod(Hebcal.todayKey()).length >= Model.MAX_SEDARIM) {
+          await toast('אפשר עד ' + Model.MAX_SEDARIM + ' סדרים', 'error');
+          return;
+        }
         var addFrom = await askApplyFrom('הוספת סדר',
           'סדר נוסף ייכנס ללוח הזמנים. חודשים שלפני היום שתבחר ימשיכו להציג את הסדרים שהיו בהם.');
         if (!addFrom) return;
         var added = Model.addSeder(addFrom, null);
         if (!added) { await toast('אפשר עד ' + Model.MAX_SEDARIM + ' סדרים', 'error'); return; }
         await Model.saveSettings();
+        await sayIfLater(addFrom);
         state.gradesSeder = added;
         await refresh();
       } else if (t.hasAttribute && t.hasAttribute('data-sdel')) {
         var delId = t.getAttribute('data-sdel');
-        // Named in the question, and the answer says where the change starts -
-        // "delete" would be a lie about what this does to the months behind it.
-        var delFrom = await askApplyFrom('הסרת ' + S().sedarim[delId].label,
-          esc(S().sedarim[delId].label) + ' לא יופיע מהיום שתבחר ואילך. ' +
-          'שום רישום לא נמחק, והימים שלפני כן ימשיכו להציג אותו.');
+        var delLabel = S().sedarim[delId].label;
+        if (Model.sederIdsOfPeriod(viewDay()).length <= 1) {
+          await toast('צריך להשאיר לפחות סדר אחד', 'error');
+          return;
+        }
+        // From the chosen day the seder is gone - its records on those days
+        // with it, which is what "remove from here on" means to the person
+        // asking; a record left behind kept the seder on the calendar and the
+        // removal looked as if it had not worked. The days before it keep
+        // everything. The dialog counts this seder's records, not every
+        // recorded day, and says they will go.
+        var delFrom = await askApplyFrom('הסרת ' + delLabel,
+          esc(delLabel) + ' יורד מהלוח מהיום שתבחר ואילך, יחד עם הרישומים שלו מאותו יום. ' +
+          'הימים שלפני כן ממשיכים להציג אותו על כל מה שנרשם בו.',
+          {
+            count: function (from) {
+              return Model.sederRecordDays(from, delId).then(function (d) { return d.length; });
+            },
+            phrase: function (n, from, isNow) {
+              if (!n) return isNow ? '' : 'אין רישומים על ' + delLabel + ' מ־' + dayLabelYear(from) + ' ואילך.';
+              return isNow
+                ? 'היום כבר נרשם על ' + delLabel + ' — הרישום הזה יימחק.'
+                : 'יש ' + daysPhrase(n) + ' עם רישום על ' + delLabel + ' מ־' + dayLabelYear(from) +
+                  ' ואילך — הרישומים האלה יימחקו.';
+            }
+          });
         if (!delFrom) return;
         if (!Model.removeSeder(delFrom, delId)) {
           await toast('צריך להשאיר לפחות סדר אחד', 'error');
           return;
         }
+        // Edits typed into this seder's fields and not yet saved would have
+        // been written by the next שמירה without ever appearing in its list.
+        dropPendingFor(delId);
         await Model.saveSettings();
+        await sayIfLater(delFrom);
+        var gone = await Model.clearSederRecordsFrom(delFrom, delId);
+        if (gone) await toast('נמחקו הרישומים של ' + delLabel + ' ב' + daysPhrase(gone), 'success');
         await refresh();
       } else if (t.hasAttribute && t.hasAttribute('data-pending-save')) {
         await savePending(t.getAttribute('data-pending-save'));
@@ -3047,6 +3444,10 @@
         var noneBox = pick.querySelector('[data-part="none"]');
         if (noneBox && t.getAttribute('data-part') !== 'none') noneBox.checked = false;
         pick.classList.toggle('is-empty', !!(noneBox && noneBox.checked));
+        if (pick.id === 'set-tracking') await saveTracking();
+      } else if (t.id === 'set-tracking') {
+        // The Gregorian picker is one plain date field.
+        await saveTracking();
       } else if (t.hasAttribute && t.hasAttribute('data-sname')) {
         var nameId = t.getAttribute('data-sname');
         var nextName = t.value.trim();
@@ -3126,8 +3527,22 @@
     // Refresh the live seder often enough that a running total stays honest,
     // rarely enough that it costs nothing.
     tickTimer = setInterval(async function () {
-      if (state.view !== 'month') return;
       var today = Hebcal.todayKey();
+      if (state.today && today !== state.today) {
+        // The day turned over while the tab stayed open. The header, the month
+        // on screen and the outline round "today" all still said yesterday -
+        // and on the first of a month the new day was not on the calendar at
+        // all, while the punch bar was already recording on it.
+        var wasCurrent = monthDayKeys().indexOf(state.today) >= 0;
+        state.today = today;
+        renderTodayHeader();
+        if (wasCurrent) state.ptr = Hebcal.monthOf(kind(), today);
+        Model.clearCache();
+        await refresh();
+        if (state.panel) renderPanel();
+        return;
+      }
+      if (state.view !== 'month') return;
       // Re-read before drawing. The reminder runs in the background instance,
       // and the arrival a tap on it records lands in storage - not in this
       // tab's copy of the month. A tab the user is watching is never suspended,
@@ -3140,8 +3555,14 @@
       // The moment a seder ends, an open arrival is closed for the user; that
       // changes the record, so the whole month redraws rather than just the bar.
       var changed = await Model.autoClose([today], today, nowMinutes());
-      if (changed || todaySignature(today) !== before) await renderMonth();
-      else renderPunchBar();
+      if (changed || todaySignature(today) !== before) {
+        await renderMonth();
+        // The panel reads the same record; left alone it went on showing the
+        // day as it was before the reminder (or the automatic close) wrote to it.
+        if (state.panel && state.panel.dayKey === today) renderPanel();
+      } else {
+        renderPunchBar();
+      }
     }, 30000);
   }
   function stopTick() {
@@ -3150,7 +3571,7 @@
 
   /** Today's records, flattened - enough to tell "something was written". */
   function todaySignature(dayKey) {
-    var ids = Model.sederIdsFor(dayKey), parts = [];
+    var ids = Model.sederIdsOn(dayKey), parts = [];
     for (var i = 0; i < ids.length; i++) {
       parts.push(ids[i] + ':' + JSON.stringify(Model.sederRecord(dayKey, ids[i]) || null));
     }
@@ -3174,28 +3595,73 @@
     }, 1200);
   }
 
+  function renderTodayHeader() {
+    var today = Hebcal.todayKey();
+    var h = Hebcal.hebrewOf(today);
+    $('hebrew-today').textContent = DOW[Hebcal.weekday(today)] + ', ' +
+      Hebcal.gematria(h.day) + ' ' + h.monthName + ' ' + Hebcal.hebrewYearLabel(h.year);
+  }
+
+  /**
+   * Settings that could not be read at all. Nothing is drawn from the
+   * defaults in their place - the first save would have written the defaults
+   * over the real ones - so the tab says what happened and offers to try again.
+   */
+  function showBootError(payload, err) {
+    if (window.console) console.error('boot', err);
+    var old = $('boot-error');
+    if (old) old.parentNode.removeChild(old);
+    var box = document.createElement('div');
+    box.className = 'scope-note is-past';
+    box.id = 'boot-error';
+    box.innerHTML = '<span class="scope-icon" aria-hidden="true">◷</span>' +
+      '<span><strong>לא ניתן לקרוא את ההגדרות מהאחסון.</strong> ' + esc((err && err.message) || '') +
+      ' שום דבר לא נשמר ולא נמחק.</span>' +
+      '<button class="link-btn" type="button" id="boot-retry">ניסיון נוסף</button>';
+    $('content').insertBefore(box, $('content').firstChild);
+    $('boot-retry').addEventListener('click', function () {
+      box.parentNode.removeChild(box);
+      boot(payload);
+    });
+  }
+
+  var wired = false;
+
   async function boot(payload) {
     applyTheme(payload && payload.theme);
-    await Model.loadSettings();
+    try {
+      await Model.loadSettings();
+    } catch (err) {
+      showBootError(payload, err);
+      return;
+    }
+    state.permissions = (payload && payload.permissions) || null;
     syncPtr();
     state.ready = true;
-
-    var h = Hebcal.hebrewOf(Hebcal.todayKey());
-    $('hebrew-today').textContent = DOW[Hebcal.weekday(Hebcal.todayKey())] + ', ' +
-      Hebcal.gematria(h.day) + ' ' + h.monthName + ' ' + Hebcal.hebrewYearLabel(h.year);
+    state.today = Hebcal.todayKey();
+    renderTodayHeader();
 
     var modeBtns = $('view-mode').querySelectorAll('.seg-btn');
     for (var i = 0; i < modeBtns.length; i++) {
       modeBtns[i].classList.toggle('is-active', modeBtns[i].getAttribute('data-mode') === S().viewMode);
     }
 
-    wire();
+    // Once: the listeners sit on elements that live as long as the page, and
+    // a second plugin.boot (a retry, a host that re-sends it) must not double them.
+    if (!wired) { wire(); wired = true; }
     await refresh();
     startTick();
   }
 
   Otzaria.on('plugin.boot', boot);
   Otzaria.on('theme.changed', applyTheme);
+  // The settings screen says when "run in background" is off; it has to hear
+  // when that changes without a reload.
+  Otzaria.on('plugin.permissions_changed', function (d) {
+    if (!d || !d.permissions) return;
+    state.permissions = d.permissions;
+    if (state.view === 'settings' && state.ready) renderSettings();
+  });
   // The host freezes the tab when the user switches away and thaws it without
   // reloading; resumed does not fire on first load, which is why boot starts it.
   Otzaria.on('plugin.suspended', stopTick);
@@ -3207,16 +3673,98 @@
     Model.clearCache();
     refresh();
   });
-  // The tap on the reminder is answered by the instance that showed it, which
-  // is the background one; this tab only has to stop showing the day as it was
-  // before. Named here rather than taken from the reminder module, which this
-  // page does not load.
-  Otzaria.on('seder.arrivalTapped', function () { reloadFromStorage(); });
-
-
-  $('about-btn').addEventListener('click', async function () {
-    await Otzaria.call('ui.showMessage', {
-      message: 'שמירת סדרים · רישום ומעקב אישי אחר סדרי הלימוד. כל הנתונים נשמרים במחשב זה בלבד.'
-    });
+  // Every tap on one of this plugin's messages arrives as the SDK's own
+  // ui.messageClicked - the host refuses a subscription to any other name -
+  // and the payload's `kind` says which message it was.
+  Otzaria.on('ui.messageClicked', function (data) {
+    var p = (data && data.payload) || {};
+    if (p.kind === 'arrival') arrivalTapped(data);
+    else if (p.kind === 'undo') undoPunch(p);
   });
+
+  // The tap on the reminder is answered by the background instance that
+  // showed it; this tab first only catches up. But that instance may have been
+  // evicted meanwhile (the host keeps four), so after a moment the tab checks
+  // whether the arrival landed and records it itself if not. Both go through
+  // recordArrival, which writes one arrival however many answer.
+  function arrivalTapped(data) {
+    setTimeout(async function () {
+      try {
+        var p = (data && data.payload) || {};
+        if (p.dayKey && p.sederId) {
+          Model.clearCache();
+          await Model.loadMonth(p.dayKey.slice(0, 7));
+          var rec = Model.sederRecord(p.dayKey, p.sederId);
+          if (!(rec && rec.events && rec.events.length)) await Reminder.handleTap(data);
+        }
+      } catch (e) {
+        if (window.console) console.error('arrival tap', e);
+      }
+      reloadFromStorage();
+    }, 1500);
+  }
+
+  // A tap on the "recorded" toast takes the punch back, if it is still the
+  // last thing written on that seder.
+  async function undoPunch(p) {
+    if (!p.dayKey || !p.sederId) return;
+    var undone = false;
+    await Model.updateSeder(p.dayKey, p.sederId, function (s) {
+      var last = s.events && s.events[s.events.length - 1];
+      if (last && last.k === p.k && last.t === p.t) { s.events.pop(); undone = true; }
+    });
+    await toast(undone ? 'הרישום בוטל' : 'הרישום כבר השתנה ולא בוטל', undone ? 'success' : 'error');
+    await refresh();
+  }
+
+
+  // A storage call the host refused ends up here, from whichever handler was
+  // running: the model throws rather than pretending, and this is the one
+  // place that turns the throw into words on screen. Memory and storage may
+  // disagree after such a failure, so the screens are redrawn from storage.
+  window.addEventListener('unhandledrejection', async function (e) {
+    var err = e && e.reason;
+    if (!Model.isStorageError(err)) return;
+    e.preventDefault();
+    if (window.console) console.error('storage ' + err.storage + ' failed: ' + err.key, err.cause);
+    await toast(err.message, 'error');
+    try {
+      Model.clearCache();
+      if (err.storage === 'write' && err.key === 'settings') await Model.loadSettings();
+      await refresh();
+      if (state.panel) renderPanel();
+    } catch (e2) { /* the re-read failed as well; the toast has said so */ }
+  });
+
+  /**
+   * The legend and the three sentences that explain the screen, in the day
+   * panel's frame. The outline colours carried no words anywhere before this.
+   */
+  function openHelp() {
+    state.panel = null;
+    $('panel-title').textContent = 'עזרה';
+    function key(cls, text) {
+      return '<div class="legend-row"><span class="chip ' + cls + ' legend-chip">' +
+        '<span class="chip-name">א</span><span class="chip-hours ltr">09:00–13:00</span></span>' +
+        '<span>' + text + '</span></div>';
+    }
+    $('panel-body').innerHTML =
+      '<div class="card"><h3 class="card-title">איך זה עובד</h3>' +
+      '<p>לוחצים <strong>הגעתי</strong> כשנכנסים לסדר ו<strong>יצאתי</strong> כשיוצאים — גם ליציאה באמצע. ' +
+      'סדר שלא נסגר נסגר מאליו בשעת הסיום שלו. יום שעבר משלימים בלחיצה על השבב שלו בלוח.</p>' +
+      '<p>האיחור נמדד מהכניסה הראשונה, יציאה מוקדמת מהיציאה האחרונה, וזמן מחוץ לסדר מכל יציאה שעברה את סף ' +
+      'היציאה הקצרה. הכל נחתך לשעות הסדר הרשמיות.</p></div>' +
+      '<div class="card"><h3 class="card-title">מקרא</h3>' +
+      key('s-recorded o-full', 'סדר מלא') + key('s-recorded o-late', 'איחור') +
+      key('s-recorded o-split', 'יציאה באמצע') + key('s-recorded o-early', 'יציאה מוקדמת') +
+      key('s-active o-open', 'בפנים עכשיו') + key('s-recorded o-void', 'רישום מחוץ לשעות הסדר') +
+      '<div class="legend-row"><span class="chip s-missing legend-chip"><span class="chip-name">א</span><span>חסר</span></span><span>לא נרשם</span></div>' +
+      '<div class="legend-row"><span class="chip s-absent legend-chip"><span class="chip-name">א</span><span>חיסור</span></span><span>סומן כחיסור</span></div>' +
+      '<p class="hint">נקודה בפינת שבב אומרת שיש עליו הערה; ✦ ליד תאריך אומר שתקופה קובעת את שעותיו.</p></div>' +
+      '<p class="hint">שמירת סדרים · רישום ומעקב אישי אחר סדרי הלימוד. כל הנתונים נשמרים במחשב זה בלבד.</p>';
+    $('scrim').classList.remove('is-hidden');
+    var close = $('panel-close');
+    if (close && close.focus) close.focus();
+  }
+  $('about-btn').addEventListener('click', openHelp);
 })();

@@ -92,7 +92,10 @@ var OLD_BACKUP = {
   check('ארבעה סדרים עדיין מוגדרים', Model.sederIds().join(','), 'a,b,c,d');
   check('והשם שניתן נשמר', reloaded.sedarim.c.label, 'סדר צהריים');
   check('ולסדר הרביעי יש שעות', !!Model.defFor('d', Hebcal.todayKey()).start, true);
-  check('וכולם רצים היום', Model.sederIdsFor(Hebcal.todayKey()).join(','), 'a,b,c,d');
+  // What the timetable runs, not what runs on the calendar day this happens to
+  // be executed on: a fresh install has no seder on Friday and Shabbos, and
+  // the day's question failed the suite every weekend.
+  check('וכולם רצים היום', Model.sederIdsOfPeriod(Hebcal.todayKey()).join(','), 'a,b,c,d');
 
   /* Backup and restore with four sedarim. importAll runs the same migration
      that a launch does, on settings written by whatever build made the file -
@@ -110,7 +113,7 @@ var OLD_BACKUP = {
   check('שחזור אינו נופל', threw4, null);
   check('ארבעת הסדרים חזרו', Model.sederIds().join(','), 'a,b,c,d');
   check('והשמות איתם', Model.getSettings().sedarim.c.label, 'סדר צהריים');
-  check('וכולם רצים', Model.sederIdsFor(Hebcal.todayKey()).join(','), 'a,b,c,d');
+  check('וכולם רצים', Model.sederIdsOfPeriod(Hebcal.todayKey()).join(','), 'a,b,c,d');
 
   lines.push('');
   lines.push('--- storage from a newer build ---');

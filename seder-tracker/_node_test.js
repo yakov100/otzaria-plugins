@@ -203,15 +203,12 @@ var FRI = '2026-08-07';
   check('ולא סופר מחוץ לטווח', await Model.daysRecordedIn('2026-09-01', '2026-09-30'), 0);
 
   // ---------------------------------------------------------------------
-  group('hiding a finished period leaves its days exactly as they were');
+  group('deleting a finished period is what re-judges its days');
   s = await fresh();
   Model.addPeriod({ label: 'זמן שעבר', from: '2026-08-01', to: '2026-08-31',
                     hours: { a: { start: '07:00', end: '12:00' } } });
   var pid = Model.periodList()[0].id;
-  check('לפני ההסתרה', Model.defFor('a', '2026-08-05').start, '07:00');
-  Model.hidePeriod(pid, true);
-  check('אחרי ההסתרה – ללא שינוי', Model.defFor('a', '2026-08-05').start, '07:00');
-  check('והיא מסומנת כמוסתרת', Model.findPeriod(pid).hidden, true);
+  check('לפני המחיקה', Model.defFor('a', '2026-08-05').start, '07:00');
   Model.removePeriod(pid);
   check('מחיקה – זה מה שכן משנה', Model.defFor('a', '2026-08-05').start, '09:00');
 
