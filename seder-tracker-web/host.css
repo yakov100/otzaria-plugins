@@ -1,0 +1,39 @@
+/* What Otzaria draws for the plugin, drawn by the page instead. */
+
+/* The message strip: bottom centre, above everything but the dialogs. */
+.web-toasts {
+  position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+  display: flex; flex-direction: column; gap: 8px; align-items: center;
+  width: min(520px, calc(100% - 32px)); z-index: 40; pointer-events: none;
+}
+.web-toast {
+  pointer-events: auto;
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px 10px 14px; border-radius: 10px;
+  background: var(--color-on-surface); color: var(--color-surface);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  font-family: var(--font-ui); font-size: 0.95em; line-height: 1.4;
+  animation: web-toast-in 160ms ease-out;
+}
+.web-toast.is-success { background: var(--color-ok); color: #FFFFFF; }
+.web-toast.is-error   { background: var(--color-error); color: var(--color-on-error); }
+.web-toast.is-tappable { cursor: pointer; }
+.web-toast.is-tappable:hover { filter: brightness(1.08); }
+.web-toast-text { flex: 1; }
+.web-toast-close {
+  flex-shrink: 0; border: 0; background: transparent; color: inherit; opacity: 0.75;
+  font-size: 0.9em; cursor: pointer; padding: 2px 4px;
+}
+.web-toast-close:hover { opacity: 1; }
+@keyframes web-toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+/* The confirm dialog sits above the day panel and the "from when" dialog. */
+.scrim.web-confirm { z-index: 50; }
+.web-confirm-body { white-space: pre-line; }
+
+.warn .link-btn { font-size: 1em; margin-inline-start: 4px; }
+
+/* The hidden copy that runs the reminder. */
+.web-bg { position: absolute; width: 0; height: 0; border: 0; visibility: hidden; }
+
+@media print { .web-toasts, .web-confirm { display: none !important; } }

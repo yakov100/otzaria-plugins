@@ -11,6 +11,15 @@
       "port": 8765
     },
     {
+      "name": "seder-tracker-web",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "-c",
+        "import functools,http.server as h\nclass H(h.SimpleHTTPRequestHandler):\n    def end_headers(self):\n        self.send_header('Cache-Control','no-store')\n        h.SimpleHTTPRequestHandler.end_headers(self)\nh.ThreadingHTTPServer(('127.0.0.1',8770), functools.partial(H, directory='seder-tracker-web')).serve_forever()\n"
+      ],
+      "port": 8770
+    },
+    {
       "name": "seder-tracker-nocache",
       "runtimeExecutable": "python",
       "runtimeArgs": [
