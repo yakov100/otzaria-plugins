@@ -1095,7 +1095,7 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
     </div>
   </div>
 </div>
-<script>var WEB_BUILD = {"version":"1.0.6","base":"2.4.6"};</script>
+<script>var WEB_BUILD = {"version":"1.0.7","base":"2.4.7"};</script>
 <script>
 /* Browser host: stands in for Otzaria so the unchanged plugin runs as a page.
 
@@ -5717,9 +5717,17 @@ var Exporter = (function () {
     if (!state.panel) return;
     // What is typed in the note box survives a redraw: the tick, and a change
     // written elsewhere, redraw the panel under the user's hands.
+    //
+    // Only a box of this same seder on this same day, and only if something
+    // was typed in it. The last panel's content used to stay in the page,
+    // hidden, and its box was taken for this one's draft: a note turned up on
+    // the next seder opened and was written there on close, and an empty box
+    // wiped the next seder's note the same way - by opening it and nothing more.
+    var key = panelKey(state.panel);
     var prevNote = $('seder-note');
-    var draft = prevNote ? prevNote.value : null;
-    var noteFocused = !!prevNote && document.activeElement === prevNote;
+    var draft = (prevNote && prevNote.dataset.key === key &&
+                 prevNote.value !== (prevNote.dataset.orig || '')) ? prevNote.value : null;
+    var noteFocused = draft != null && document.activeElement === prevNote;
     var c = cellData(state.panel.dayKey, state.panel.sederId);
     var lbl = dayLabels(c.dayKey);
     var h = Hebcal.hebrewOf(c.dayKey);
@@ -5865,23 +5873,48 @@ var Exporter = (function () {
 
     $('panel-body').innerHTML = html;
     var storedNote = (c.rec && c.rec.note) || '';
-    if (draft != null && draft !== storedNote) {
-      var box = $('seder-note');
-      if (box) { box.value = draft; if (noteFocused) box.focus(); }
+    var box = $('seder-note');
+    if (box) {
+      // The box says whose it is and what it showed when it was drawn, so that
+      // closing asks the box what changed - not the cache, which is empty for a
+      // moment whenever a month is re-read, and read as "no note" then.
+      box.dataset.key = key;
+      box.dataset.orig = storedNote;
+      if (draft != null && draft !== storedNote) {
+        box.value = draft;
+        if (noteFocused) box.focus();
+      }
     }
   }
+
+  function panelKey(p) { return p.dayKey + '|' + p.sederId; }
 
   function row(k, v) {
     return '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>';
   }
 
-  function openPanel(dayKey, sederId) {
-    state.panel = { dayKey: dayKey, sederId: sederId };
-    $('scrim').classList.remove('is-hidden');
-    renderPanel();
-    // Keyboard users land inside the panel, not on the page behind it.
-    var close = $('panel-close');
-    if (close && close.focus) close.focus();
+  async function openPanel(dayKey, sederId) {
+    // Should a panel be opened over another one - a chip behind the dark area
+    // reached from the keyboard - what was typed in the one being left is
+    // kept, as closing it would keep it.
+    var prev = state.panel, prevBox = $('seder-note');
+    try {
+      if (prev) await keepTypedNote(prev, prevBox);
+      // The month is in memory almost always. Not for the moment it is being
+      // re-read (the tick, a write), and a panel drawn then showed the seder
+      // empty - and a note typed into that empty box replaced one never seen.
+      await Model.loadMonth(dayKey.slice(0, 7));
+    } finally {
+      state.panel = { dayKey: dayKey, sederId: sederId };
+      // Drawn from nothing: whatever the last panel left in the page is not
+      // this seder's.
+      $('panel-body').innerHTML = '';
+      $('scrim').classList.remove('is-hidden');
+      renderPanel();
+      // Keyboard users land inside the panel, not on the page behind it.
+      var close = $('panel-close');
+      if (close && close.focus) close.focus();
+    }
   }
   /**
    * Close the panel, keeping a note that was typed and not saved. What is in
@@ -5893,10 +5926,18 @@ var Exporter = (function () {
     var box = $('seder-note');
     state.panel = null;
     $('scrim').classList.add('is-hidden');
-    if (!p || !box) return;
-    var stored = (Model.sederRecord(p.dayKey, p.sederId) || {}).note || '';
+    await keepTypedNote(p, box);
+  }
+
+  /**
+   * Write a panel's note box if something was typed in it. Asked of the box
+   * itself - whose seder it is, and what it showed when it was drawn - so a
+   * box that belongs to another seder, or one nobody typed in, writes nothing.
+   */
+  async function keepTypedNote(p, box) {
+    if (!p || !box || box.dataset.key !== panelKey(p)) return;
     var typed = box.value;
-    if (typed === stored) return;
+    if (typed === (box.dataset.orig || '')) return;
     await Model.updateSeder(p.dayKey, p.sederId, function (s) { s.note = typed; });
     await toast('ההערה נשמרה', 'success');
     if (state.view === 'month') await renderMonth();
@@ -8006,7 +8047,11 @@ var Exporter = (function () {
    * panel's frame. The outline colours carried no words anywhere before this.
    */
   function openHelp() {
+    // Reached from the keyboard while a seder's panel is open, it takes that
+    // panel's place; what was typed in its note box is kept, as closing would.
+    var was = state.panel, box = $('seder-note');
     state.panel = null;
+    keepTypedNote(was, box);
     $('panel-title').textContent = 'עזרה';
     function key(cls, text) {
       return '<div class="legend-row"><span class="chip ' + cls + ' legend-chip">' +
@@ -8026,7 +8071,7 @@ var Exporter = (function () {
       '<div class="legend-row"><span class="chip s-missing legend-chip"><span class="chip-name">א</span><span>חסר</span></span><span>לא נרשם</span></div>' +
       '<div class="legend-row"><span class="chip s-absent legend-chip"><span class="chip-name">א</span><span>חיסור</span></span><span>סומן כחיסור</span></div>' +
       '<p class="hint">נקודה בפינת שבב אומרת שיש עליו הערה; ✦ ליד תאריך אומר שתקופה קובעת את שעותיו.</p></div>' +
-      '<p class="hint">שמירת סדרים · רישום ומעקב אישי אחר סדרי הלימוד. כל הנתונים נשמרים בדפדפן זה בלבד. גרסת דפדפן 1.0.6, על בסיס התוסף 2.4.6.</p>';
+      '<p class="hint">שמירת סדרים · רישום ומעקב אישי אחר סדרי הלימוד. כל הנתונים נשמרים בדפדפן זה בלבד. גרסת דפדפן 1.0.7, על בסיס התוסף 2.4.7.</p>';
     $('scrim').classList.remove('is-hidden');
     var close = $('panel-close');
     if (close && close.focus) close.focus();

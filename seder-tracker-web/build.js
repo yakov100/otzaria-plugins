@@ -15,7 +15,7 @@ var path = require('path');
 
 // The page's own version. Separate from the plugin's; see version-numbering:
 // at most three components, each a single digit.
-var WEB_VERSION = '1.0.6';
+var WEB_VERSION = '1.0.7';
 
 var ROOT = path.join(__dirname, '..', 'seder-tracker');
 var OUT = path.join(__dirname, 'שמירת-סדרים.html');

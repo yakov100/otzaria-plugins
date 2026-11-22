@@ -513,49 +513,78 @@ scenario('הזנה ידנית, עריכה ומחיקה', async function () {
   await click('.chip[data-day="' + day + '"][data-seder="a"]');
   ok('חלון הפירוט נפתח', !q('#scrim').classList.contains('is-hidden'));
 
+  var C = W().Calc;
+  var chipSel = '.chip[data-day="' + day + '"][data-seder="a"]';
+  // Saving hours closes the panel (2.4.5): there is nothing left to do in it.
+  // Every step after a save opens the chip again, as the user would.
+  async function reopen() { if (q('#scrim').classList.contains('is-hidden')) await click(chipSel); }
+
   var def = W().Model.defFor('a', day);
   await setVal('#new-in', def.start);
   await setVal('#new-out', def.end);
   await click('#add-seg');
   eq('המקטע נוסף', rec(day, 'a').events.length, 2);
+  ok('והפאנל נסגר', q('#scrim').classList.contains('is-hidden'));
+  await reopen();
   // an exit at the end of the seder leaves nothing to come back to
   ok('יציאה בסוף הסדר: אין שורה ריקה', !q('#new-in'));
   ok('ואין כפתור כניסה נוספת', !q('#show-add-seg'));
-  // an exit before the end: the extra row waits behind "כניסה נוספת"
-  await setVal('[data-seg="0"][data-edge="out"]', W().Calc.toHHMM(W().Calc.toMinutes(def.end) - 60));
+  // an exit before the end: the extra row waits behind "כניסה נוספת".
+  // Thirty minutes, not sixty: at 00:00 the seeded seder is an hour long.
+  var earlier = C.toHHMM(C.toMinutes(def.end) - 30);
+  await setVal('[data-seg="0"][data-edge="out"]', earlier);
+  eq('עריכת יציאה נשמרה', rec(day, 'a').events[1].t, earlier);
   ok('אחרי השמירה אין שורה ריקה', !q('#new-in'));
   ok('ויש כפתור כניסה נוספת', !!q('#show-add-seg'));
+  // The block now starts late, leaving room before it.
+  var lateIn = C.toHHMM(C.toMinutes(def.start) + 20);
+  await setVal('[data-seg="0"][data-edge="in"]', lateIn);
+  eq('עריכת כניסה נשמרה', rec(day, 'a').events[0].t, lateIn);
   await click('#show-add-seg');
   ok('הכפתור פותח את השורה', !!q('#new-in'));
 
-  // a second block, leaving a gap in the middle
-  var mid1 = W().Calc.toHHMM(W().Calc.toMinutes(def.start) + 20);
-  var mid2 = W().Calc.toHHMM(W().Calc.toMinutes(def.start) + 50);
-  await setVal('#new-in', mid1);
-  await setVal('#new-out', mid2);
+  // a second block typed in after the first but earlier in the day: it is
+  // put in time order, not appended
+  var early2 = C.toHHMM(C.toMinutes(def.start) + 10);
+  await setVal('#new-in', def.start);
+  await setVal('#new-out', early2);
   await click('#add-seg');
-  ok('מקטע שני נוסף ומוזג לפי סדר הזמנים', rec(day, 'a').events.length === 2 || rec(day, 'a').events.length === 4);
+  var evs = rec(day, 'a').events;
+  eq('מקטע שני נוסף', evs.length, 4);
+  eq('ומוין לפני הראשון', evs[0].t, def.start);
+  eq('והראשון אחריו', evs[2].t, lateIn);
 
   // reject an exit before its entry
+  await reopen();
   var before = JSON.stringify(rec(day, 'a').events);
+  var errorsBefore = host.toasts.filter(function (t) { return /Error/.test(t); }).length;
   if (q('#show-add-seg')) await click('#show-add-seg');
   await setVal('#new-in', def.end);
   await setVal('#new-out', def.start);
   await click('#add-seg');
   eq('יציאה לפני כניסה נדחית', JSON.stringify(rec(day, 'a').events), before);
-  ok('והוצגה הודעת שגיאה', host.toasts.some(function (t) { return /Error/.test(t); }));
+  ok('והוצגה הודעת שגיאה', host.toasts.filter(function (t) { return /Error/.test(t); }).length > errorsBefore);
+  ok('והפאנל נשאר פתוח לתיקון', !q('#scrim').classList.contains('is-hidden'));
+
+  // A note typed and not saved rides through the redraws below, and is
+  // saved when the panel closes.
+  await reopen();
+  q('#seder-note').value = 'טיוטה';
 
   // edit an existing time
-  var firstIn = q('[data-seg="0"][data-edge="in"]');
-  var newT = W().Calc.toHHMM(W().Calc.toMinutes(def.start) + 5);
-  await setVal(firstIn, newT);
+  var newT = C.toHHMM(C.toMinutes(def.start) + 5);
+  await setVal('[data-seg="0"][data-edge="in"]', newT);
   eq('עריכת שעה נשמרה', rec(day, 'a').events[0].t, newT);
+  eq('הטיוטה שרדה את העריכה', q('#seder-note').value, 'טיוטה');
 
   // delete
-  var n = W().Calc.toSegments(rec(day, 'a').events).length;
+  var n = C.toSegments(rec(day, 'a').events).length;
   await click('[data-del-seg="0"]');
   var after = rec(day, 'a');
-  ok('מחיקת מקטע הסירה זוג שלם', after === null || W().Calc.toSegments(after.events).length === n - 1);
+  ok('מחיקת מקטע הסירה זוג שלם', after === null || C.toSegments(after.events).length === n - 1);
+  eq('הטיוטה שרדה את המחיקה', q('#seder-note').value, 'טיוטה');
+  await click('#panel-close');
+  eq('ונשמרה בסגירה', (rec(day, 'a') || {}).note, 'טיוטה');
 });
 
 scenario('Enter מוסיף מקטע', async function () {
