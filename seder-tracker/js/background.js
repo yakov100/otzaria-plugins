@@ -21,6 +21,14 @@
  *                 shut this instance down, the same events raise it again and
  *                 `plugin.boot` runs the check before the event itself does.
  *
+ * Only user movement passes `present`. The first two put the question up as
+ * they always did - that is what reaches someone reading the same page without
+ * moving - but nothing tells them whether anyone could see it: the host draws
+ * it inside its own window for six seconds and calls it shown even when that
+ * window is minimised, hidden, or on a screen asleep. So what they put up is
+ * marked not seen, and the user's next move puts it up once more (see
+ * Reminder.check).
+ *
  * The timer is re-armed rather than left to run long: a laptop that sleeps
  * stretches a pending timeout by however long it was away, so no single
  * timeout is trusted for more than a few minutes and each one re-plans from the
@@ -91,16 +99,16 @@
   }
 
   async function tick() {
-    await Reminder.wake(false);
+    await Reminder.wake(false, false);
     plan();
   }
 
   Otzaria.on('plugin.boot', async function () {
-    await Reminder.wake(true);
+    await Reminder.wake(true, false);
     plan();
   });
-  Otzaria.on('navigation.changed', function () { Reminder.wake(false); });
-  Otzaria.on('reader.current_ref_changed', function () { Reminder.wake(false); });
+  Otzaria.on('navigation.changed', function () { Reminder.wake(false, true); });
+  Otzaria.on('reader.current_ref_changed', function () { Reminder.wake(false, true); });
   Otzaria.on('ui.messageClicked', function (data) {
     Reminder.handleTap(data).catch(function (e) {
       if (typeof console !== 'undefined' && console.error) console.error('reminder tap', e);

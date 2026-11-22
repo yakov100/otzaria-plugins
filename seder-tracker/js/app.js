@@ -812,9 +812,6 @@
           out.push(label + ': <span class="ltr">' + esc(h.start || '—') + '–' +
             esc(h.end || '—') + '</span>');
         }
-        if (isPending('sched', id + '.shortExitMinutes')) {
-          out.push(label + ': יציאה קצרה עד ' + esc(p[id + '.shortExitMinutes']) + ' דק׳');
-        }
         for (var w = 0; w < 7; w++) {
           var dk = 'day:' + id + ':' + w;
           if (!isPending('sched', dk)) continue;
@@ -825,7 +822,11 @@
     }
     var keys = Object.keys(p).sort();
     for (i = 0; i < keys.length; i++) {
-      var a = keys[i].split(':');            // <sederId>:<index>:<field>
+      var a = keys[i].split(':');            // <sederId>:<index>:<field>, or <sederId>:shortExitMinutes
+      if (a.length === 2) {
+        out.push(esc(S().sedarim[a[0]].label) + ': יציאה קצרה עד ' + esc(p[keys[i]]) + ' דק׳');
+        continue;
+      }
       var band = 'דרגה ' + (+a[1] + 1) + ' של ' + esc(S().sedarim[a[0]].label) + ': ';
       out.push(band + (a[2] === 'name' ? 'השם "' + esc(p[keys[i]]) + '"'
         : a[2] === 'maxMinutes' ? 'עד ' + esc(p[keys[i]]) + ' דק׳'
@@ -937,6 +938,11 @@
     var keys = Object.keys(p).sort(), plan = [];
     for (var i = 0; i < keys.length; i++) {
       var a = keys[i].split(':');          // <sederId>:<index>:<field>
+      // The short exit belongs to the seder, not to a band.
+      if (a.length === 2) {
+        if (rules()[a[0]]) plan.push({ sid: a[0], field: a[1], value: p[keys[i]] });
+        continue;
+      }
       var band = (rules()[a[0]] || {}).grades;
       if (!band || !band[+a[1]]) continue;
       plan.push({ sid: a[0], index: +a[1], count: band.length,
@@ -962,6 +968,16 @@
     // otherwise change what the next edit on the same band is looking for.
     var targets = [];
     for (var i = 0; i < plan.length; i++) {
+      if (plan[i].field === 'shortExitMinutes') {
+        // A seder switched off on this entry keeps its settings there; an edit
+        // must not land on it unseen, as with the hours.
+        var runs = Array.isArray(entry.sedarim) ? entry.sedarim : Model.sederIds();
+        if (entry[plan[i].sid] && runs.indexOf(plan[i].sid) >= 0) {
+          entry[plan[i].sid].shortExitMinutes = plan[i].value;
+        }
+        targets.push(-1);
+        continue;
+      }
       var g = entry[plan[i].sid] && entry[plan[i].sid].grades;
       targets.push(g ? findBand(g, plan[i]) : -1);
     }
@@ -1413,7 +1429,7 @@
       (hasNotes ? ' has-notes' : '') + '"><thead><tr>' +
       '<th>תאריך</th><th>יום</th>';
     for (var s = 0; s < entries.ids.length; s++) {
-      html += '<th>' + esc(S().sedarim[entries.ids[s]].label) + '</th>';
+      html += '<th class="seder-col">' + esc(S().sedarim[entries.ids[s]].label) + '</th>';
     }
     // After every seder, not beside the one it belongs to: the notes read as a
     // column of sentences down the end of the page, and the columns of hours
@@ -1428,8 +1444,10 @@
         '<td>' + esc(lbl.main) + ' <span class="muted">' + esc(lbl.sub) + '</span></td>' +
         '<td>' + esc(DOW[Hebcal.weekday(k)]) + '</td>';
       if (isBlankOffDay(k)) {
-        html += '<td colspan="' + entries.ids.length + '" class="muted">' +
-          esc(offDayLabel(k)) + '</td>';
+        // The label sits in the first seder's column, centred there; the other
+        // seder columns stay empty rather than one wide cell spanning them all.
+        html += '<td class="seder-col muted off-day">' + esc(offDayLabel(k)) + '</td>';
+        for (var x = 1; x < entries.ids.length; x++) html += '<td class="seder-col"></td>';
       } else {
         // Walked by column rather than by cell: a Friday that runs only the
         // morning seder still has to leave the evening column standing, or
@@ -1437,7 +1455,7 @@
         var onDay = dayIds(k);
         for (var c = 0; c < entries.ids.length; c++) {
           if (onDay.indexOf(entries.ids[c]) < 0) {
-            html += '<td class="muted">—</td>';
+            html += '<td class="seder-col muted">—</td>';
             continue;
           }
           var cd = entries.bySeder[entries.ids[c]][i];
@@ -1462,7 +1480,7 @@
           // No data-note here, unlike the calendar's chip: the note is written
           // out at the end of the row, and a dot promising a second copy of it
           // under the pointer is a dot with nothing to say.
-          html += '<td><button class="chip s-' + cd.status + outcome + '" type="button" ' +
+          html += '<td class="seder-col"><button class="chip s-' + cd.status + outcome + '" type="button" ' +
             'title="' + esc(chipTitle(cd)) + '" ' +
             'data-day="' + esc(k) + '" data-seder="' + esc(cd.sederId) + '">' +
             label + '</button></td>';
@@ -1551,6 +1569,21 @@
         '<input type="time" id="new-out" value="' + esc(closeAt) + '">' +
         '<button class="btn is-small is-primary" type="button" id="close-seg">סגירת המקטע</button>' +
         '</div>';
+    } else if (segs.length && !state.panel.addOpen) {
+      // Once an arrival and an exit are recorded, an empty row under them read
+      // as something still to fill in. A second segment is only for leaving
+      // mid-seder and coming back, so it waits behind a button - and once the
+      // last exit is at or past the end of the seder there is nothing left to
+      // come back to, so not even the button is offered.
+      var lastOut = Calc.toMinutes(segs[segs.length - 1].outT);
+      for (var so = 0; so < segs.length; so++) {
+        lastOut = Math.max(lastOut, Calc.toMinutes(segs[so].outT));
+      }
+      if (lastOut < Calc.toMinutes(c.def.end)) {
+        html += '<div class="row-actions" style="margin-top:12px">' +
+          '<button class="btn is-small" type="button" id="show-add-seg">כניסה נוספת</button>' +
+          '</div>';
+      }
     } else {
       var suggestIn = c.def.start;
       if (events.length) suggestIn = events[events.length - 1].t;
@@ -1558,6 +1591,9 @@
       // record already runs past the official end. Blank is honest there.
       var suggestOut = c.def.end;
       if (Calc.toMinutes(suggestOut) <= Calc.toMinutes(suggestIn)) suggestOut = '';
+      // Today, before the seder has ended, the user has not left yet: an exit
+      // prefilled with the official end would be saved as if they had.
+      if (c.dayKey === Hebcal.todayKey() && nowMinutes() < Calc.toMinutes(c.def.end)) suggestOut = '';
       html += '<div class="ev-row" style="margin-top:12px">' +
         '<span class="ev-kind">כניסה ב־</span>' +
         '<input type="time" id="new-in" value="' + esc(suggestIn) + '">' +
@@ -1580,7 +1616,7 @@
     // there. Why - a chasunah, illness, a bein hazmanim day the calendar does
     // not know about - is a sentence, and it belongs in the note below.
     html += '<div class="card"><h3 class="card-title">חיסור</h3>' +
-      '<div class="row-actions">' +
+      '<div class="row-actions" style="justify-content:center">' +
       '<button class="btn is-small' + (c.rec && c.rec.absent ? ' is-primary' : '') + '" type="button" id="toggle-absent">' +
         (c.rec && c.rec.absent ? 'ביטול סימון חיסור' : 'סימון חיסור') + '</button>' +
       '</div>' +
@@ -1728,9 +1764,12 @@
     var errs = Calc.validateEvents(next);
     if (errs.length) {
       await toast(errs[0], 'error');
-      return;
+      return false;
     }
+    // Saved: the extra row folds back behind its button.
+    p.addOpen = false;
     await mutateEvents(function (evts) { evts.length = 0; next.forEach(function (e) { evts.push(e); }); });
+    return true;
   }
 
   async function mutateEvents(fn) {
@@ -2002,7 +2041,7 @@
       '<div class="card"><h3 class="card-title">ימי הסדרים ושעותיהם</h3>' +
       '<div class="card-sub">כל סדר וימיו. יום שאין בו אף סדר הוא יום ללא לימוד.</div>' +
       '<div class="tbl-wrap"><table class="tbl hours-tbl"><thead><tr>' +
-      '<th>סדר</th><th>שעות</th><th>יציאה קצרה</th><th>מתקיים בימים</th>' +
+      '<th>סדר</th><th>שעות</th><th>מתקיים בימים</th>' +
       (ids.length > 1 ? '<th></th>' : '') +
       '</tr></thead><tbody>';
     for (var i = 0; i < ids.length; i++) {
@@ -2016,8 +2055,6 @@
           '<input type="time" data-d="' + id + '.end" value="' +
           esc(shownVal('sched', id + '.end', sched[id].end)) + '">' +
           '<div class="hint is-pending-note is-hidden" id="hours-pending-' + id + '"></div></td>' +
-        '<td class="hg-num"><input type="number" data-d="' + id + '.shortExitMinutes" min="0" max="120" value="' +
-          esc(shownVal('sched', id + '.shortExitMinutes', sched[id].shortExitMinutes)) + '"> דק׳</td>' +
         '<td class="hg-days">' + sederDayBoxes(sched, id) + '</td>' +
         (ids.length > 1 ? '<td><button class="icon-btn is-small" type="button" data-sdel="' + esc(id) +
           '" title="הסרת הסדר מהתאריך שנבחר ואילך">✕</button></td>' : '') +
@@ -2055,7 +2092,7 @@
         '<label><input type="checkbox" id="set-reminder"' + (s.reminder.enabled ? ' checked' : '') +
         '><span>להזכיר בתוך אוצריא כשסדר התחיל וטרם נרשמה הגעה</span></label>' +
       '</div>' +
-      '<div class="hint">התזכורת מופיעה פעם אחת לכל סדר, ורק כשהסדר כבר התחיל וטרם נרשם בו דבר. ' +
+      '<div class="hint">התזכורת מופיעה כשהסדר כבר התחיל וטרם נרשם בו דבר, ופעם נוספת בפעולה הראשונה באוצריא אחריה, למקרה שאוצריא הייתה אז ממוזערת או מוסתרת. ' +
       'היא נשענת על ההרשאה "הרצה ברקע" של התוסף באוצריא.</div>' +
       // Read off what the host granted at boot, so the reason there is no
       // reminder is on the screen that promises one.
@@ -2115,7 +2152,7 @@
     var html = '';
     for (var w = 0; w < 7; w++) {
       html += '<label class="day-box" title="' + esc(DOW[w]) + '">' +
-        '<input type="checkbox" data-sday="' + esc(sederId) + '" data-sdayw="' + w + '"' +
+        '<input type="checkbox" class="tick" data-sday="' + esc(sederId) + '" data-sdayw="' + w + '"' +
         (shownVal('sched', 'day:' + sederId + ':' + w,
                   Model.sederRunsOn(sched, sederId, w)) ? ' checked' : '') + '><span>' +
         esc(DOW_SHORT[w]) + '</span></label>';
@@ -2251,13 +2288,21 @@
           esc(shownVal('grades', sederId + ':' + i + ':maxMinutes', g[i].maxMinutes)) + '" style="width:3.6em">') + '</td>' +
         // The first band is the grace window; it is what "not late" means here,
         // so its box is shown unticked and locked rather than left as a trap.
-        '<td><input type="checkbox" data-g="' + esc(sederId) + '" data-gi="' + i + '" data-gf="isLate"' +
+        '<td><input type="checkbox" class="tick" data-g="' + esc(sederId) + '" data-gi="' + i + '" data-gf="isLate"' +
           (i === 0 ? ' disabled title="הדרגה הראשונה היא זמן החסד"'
             : (shownVal('grades', sederId + ':' + i + ':isLate', g[i].isLate) ? ' checked' : '')) + '></td>' +
         '<td>' + (g.length > 1 ? '<button class="btn is-small is-danger" type="button" data-gdel="' + esc(sederId) + '" data-gi="' + i + '">מחיקה</button>' : '') + '</td>' +
         '</tr>';
     }
-    return html + '</tbody></table></div>' + pendingBar('grades') +
+    // The short exit sits with the lateness rules: both say how strictly a
+    // seder is counted, and neither is part of when it runs.
+    var sx = (rules()[sederId] || {}).shortExitMinutes;
+    html += '</tbody></table></div>' +
+      '<div class="short-exit"><label for="short-exit-' + esc(sederId) + '">יציאה קצרה עד</label>' +
+      '<input type="number" id="short-exit-' + esc(sederId) + '" data-gx="' + esc(sederId) + '" min="0" max="120" value="' +
+        esc(shownVal('grades', sederId + ':shortExitMinutes', sx)) + '"><span>דק׳</span></div>' +
+      '<div class="hint">יציאה באמצע הסדר שאינה ארוכה מזה נסלחת ואינה נספרת.</div>';
+    return html + pendingBar('grades') +
       '<button class="btn is-small" type="button" data-gadd="' + esc(sederId) + '" style="margin-top:10px">הוספת דרגה</button>' +
       '</div>';
   }
@@ -2297,7 +2342,7 @@
         esc(Hebcal.hebrewYearLabel(y)) + '</option>';
     }
     html += '</select>';
-    if (!dayKey) html += '<label class="date-none"><input type="checkbox" data-part="none" checked><span>ללא תאריך</span></label>';
+    if (!dayKey) html += '<label class="date-none"><input type="checkbox" class="tick" data-part="none" checked><span>ללא תאריך</span></label>';
     return html + '</span>';
   }
 
@@ -2449,9 +2494,10 @@
         // click on הוספה then wrote today off as a day with no seder.
         '<label>מתאריך</label>' + datePicker('per-from', editing ? editing.from : '') +
         '<label>עד תאריך</label>' + datePicker('per-to', editing ? editing.to : '') +
+        // Right under the field it explains, in the field's column.
+        '<div class="hint grid-note">אם משאירים את "עד תאריך" ריק, הטווח הוא יום אחד.</div>' +
       '</div>' +
-      '<div class="hint">אם משאירים את "עד תאריך" ריק, הטווח הוא יום אחד.</div>' +
-      '<label class="check"><input type="checkbox" id="per-noseder"' +
+      '<label class="check"><input type="checkbox" class="tick" id="per-noseder"' +
         (editing && editing.noSeder ? ' checked' : '') +
         '><span>אין סדר כלל בתקופה הזאת</span></label>' +
       '<div id="per-detail"' + (editing && editing.noSeder ? ' hidden' : '') + '>' +
@@ -2460,7 +2506,7 @@
     var only = editing && Array.isArray(editing.sedarim) ? editing.sedarim : null;
     for (var i = 0; i < ids.length; i++) {
       var id = ids[i];
-      html += '<label class="check"><input type="checkbox" data-persed="' + esc(id) + '"' +
+      html += '<label class="check"><input type="checkbox" class="tick" data-persed="' + esc(id) + '"' +
         (!only || only.indexOf(id) >= 0 ? ' checked' : '') + '><span>' +
         esc(S().sedarim[id].label) + '</span></label>';
     }
@@ -3019,7 +3065,12 @@
 
     body.addEventListener('click', async function (e) {
       var t = e.target;
-      if (t.id === 'add-seg') {
+      if (t.id === 'show-add-seg') {
+        state.panel.addOpen = true;
+        renderPanel();
+        var newIn = $('new-in');
+        if (newIn) newIn.focus();
+      } else if (t.id === 'add-seg') {
         var inT = $('new-in').value;
         var outT = $('new-out').value;
         if (!inT) { await toast('יש להזין שעת כניסה', 'error'); return; }
@@ -3027,7 +3078,8 @@
           await toast('שעת היציאה מוקדמת משעת הכניסה', 'error');
           return;
         }
-        await addSegment(inT, outT);
+        // The hours are in; nothing is left to do in the panel.
+        if (await addSegment(inT, outT)) await closePanel();
       } else if (t.id === 'close-seg') {
         var closeT = $('new-out').value;
         if (!closeT) { await toast('יש להזין שעת יציאה', 'error'); return; }
@@ -3048,7 +3100,7 @@
         }
         lastSeg.outT = closeT;
         lastSeg.outAuto = false;
-        await saveSegments(segsOpen);
+        if (await saveSegments(segsOpen)) await closePanel();
       } else if (t.hasAttribute && t.hasAttribute('data-del-seg')) {
         var segIdx = +t.getAttribute('data-del-seg');
         var recDel = Model.sederRecord(state.panel.dayKey, state.panel.sederId);
@@ -3500,6 +3552,11 @@
         setPending('sched', t.getAttribute('data-d'),
                    path[1] === 'shortExitMinutes' ? Math.max(0, +t.value || 0) : t.value,
                    stored[path[1]]);
+      } else if (t.hasAttribute && t.hasAttribute('data-gx')) {
+        var xsid = t.getAttribute('data-gx');
+        if (!rules()[xsid]) return;
+        setPending('grades', xsid + ':shortExitMinutes', Math.max(0, +t.value || 0),
+                   rules()[xsid].shortExitMinutes);
       } else if (t.hasAttribute && t.hasAttribute('data-g')) {
         var sid = t.getAttribute('data-g');
         var gi = +t.getAttribute('data-gi');

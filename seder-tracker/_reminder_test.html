@@ -121,6 +121,49 @@ async function reset() {
   check('והשאלה על סדר ב׳', lastMessage().message.indexOf('סדר ב׳') === 0, true);
 
   lines.push('');
+  lines.push('--- the clock, then once more on the first move ---');
+  /* Otzaria draws the message inside its own window for six seconds and calls
+     it shown even when that window is minimised or the screen is asleep. So
+     the clock's question (or startup's) goes up as always - someone reading
+     the same page without moving sees it - and the first move around Otzaria
+     after it puts it up once more. Never a third time. Each case on a day of
+     its own, so the module's memory of the cases before it cannot stand in
+     for the storage that reset() clears. */
+  await reset();
+  at('2026-09-08', 9, 0);
+  check('בתחילת הסדר, מהשעון - מופיעה', await Reminder.check(false), true);
+  check('השעון שוב - לא חוזרת', await Reminder.wake(false), false);
+  check('עליית אוצריא - לא חוזרת', await Reminder.wake(true), false);
+  check('עד כאן הודעה אחת', shown.length, 1);
+  at('2026-09-08', 9, 40);
+  check('בתנועה הראשונה אחריה - מופיעה שוב', await Reminder.wake(false, true), true);
+  check('עכשיו שתי הודעות', shown.length, 2);
+  check('תנועה נוספת - לא פעם שלישית', await Reminder.wake(false, true), false);
+  check('וגם השעון לא', await Reminder.check(false), false);
+  check('בסוף שתי הודעות בלבד', shown.length, 2);
+
+  await reset();
+  at('2026-09-09', 9, 20);
+  check('הופיעה לראשונה בתנועה', await Reminder.wake(false, true), true);
+  check('תנועה נוספת - לא חוזרת', await Reminder.wake(false, true), false);
+  check('השעון - לא חוזר', await Reminder.check(false), false);
+  check('הודעה אחת בלבד', shown.length, 1);
+
+  await reset();
+  at('2026-09-10', 9, 0);
+  await Reminder.check(false);
+  await Model.loadMonth('2026-09');
+  await Model.punch('2026-09-10', 'a', '09:02');
+  at('2026-09-10', 9, 5);
+  check('נרשמה הגעה אחרי השעון - התנועה לא מזכירה', await Reminder.wake(false, true), false);
+
+  await reset();
+  at('2026-09-13', 9, 30);
+  await Otzaria.call('storage.set', { key: 'reminder:asked', value: '2026-09-13:a' });
+  check('סימון מגרסה קודמת - השעון לא חוזר', await Reminder.check(false), false);
+  check('ותנועה כן מזכירה פעם נוספת', await Reminder.check(true), true);
+
+  lines.push('');
   lines.push('--- a seder already dealt with ---');
   await reset();
   at(DAY, 9, 5);
@@ -183,8 +226,9 @@ async function reset() {
 
   lines.push('');
   lines.push('--- a tap that comes too late ---');
-  /* The strip can sit on screen for hours, or overnight. A tap after the
-     seder ended must not write an arrival into a seder that is over. */
+  /* The strip is up for six seconds, but one shown in the last seconds of a
+     seder can still be tapped after it ended. That tap must not write an
+     arrival into a seder that is over. */
   await reset();
   at(DAY, 14, 0);
   await Reminder.handleTap({ payload: { kind: 'arrival', dayKey: DAY, sederId: 'a' } });

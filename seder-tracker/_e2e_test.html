@@ -518,6 +518,15 @@ scenario('הזנה ידנית, עריכה ומחיקה', async function () {
   await setVal('#new-out', def.end);
   await click('#add-seg');
   eq('המקטע נוסף', rec(day, 'a').events.length, 2);
+  // an exit at the end of the seder leaves nothing to come back to
+  ok('יציאה בסוף הסדר: אין שורה ריקה', !q('#new-in'));
+  ok('ואין כפתור כניסה נוספת', !q('#show-add-seg'));
+  // an exit before the end: the extra row waits behind "כניסה נוספת"
+  await setVal('[data-seg="0"][data-edge="out"]', W().Calc.toHHMM(W().Calc.toMinutes(def.end) - 60));
+  ok('אחרי השמירה אין שורה ריקה', !q('#new-in'));
+  ok('ויש כפתור כניסה נוספת', !!q('#show-add-seg'));
+  await click('#show-add-seg');
+  ok('הכפתור פותח את השורה', !!q('#new-in'));
 
   // a second block, leaving a gap in the middle
   var mid1 = W().Calc.toHHMM(W().Calc.toMinutes(def.start) + 20);
@@ -529,6 +538,7 @@ scenario('הזנה ידנית, עריכה ומחיקה', async function () {
 
   // reject an exit before its entry
   var before = JSON.stringify(rec(day, 'a').events);
+  if (q('#show-add-seg')) await click('#show-add-seg');
   await setVal('#new-in', def.end);
   await setVal('#new-out', def.start);
   await click('#add-seg');
@@ -684,7 +694,7 @@ scenario('שעות הסדרים והחלה מתוארכת', async function () {
   // שמירה confirms the whole card, so nothing else in it can be stored
   // while the pair reads backwards. Put right first, then the next field.
   await setVal('[data-d="a.end"]', goodEnd);
-  await setVal('[data-d="a.shortExitMinutes"]', '7');
+  await setVal('#short-exit-a', '7');
   eq('סף יציאה קצרה נשמר', settings().schedules[settings().schedules.length - 1].a.shortExitMinutes, 7);
 });
 
@@ -1035,7 +1045,7 @@ scenario('מסך ההגדרות מתעדכן מיד', async function () {
     await setVal('[data-d="a.start"]', '09:00');
     await setVal('[data-d="a.end"]', '13:00');
   });
-  await noStale('שינוי יציאה קצרה', async function () { await setVal('[data-d="a.shortExitMinutes"]', '25'); });
+  await noStale('שינוי יציאה קצרה', async function () { await setVal('#short-exit-a', '25'); });
   await noStale('שינוי שם סדר', async function () { await setVal('[data-sname="b"]', 'מוצ״ש'); });
   await noStale('סימון קטגוריה', async function () { await setCheck('[data-cat="missing"]', false); });
 
@@ -1063,27 +1073,27 @@ scenario('שינוי באמצע חודש', async function () {
     return H.absoluteToKey(H.keyToAbsolute(today()) + days);
   }
   ok('אין שורת המתנה לפני שנעשה שינוי',
-     q('#pending-sched').classList.contains('is-hidden'));
+     q('#pending-grades').classList.contains('is-hidden'));
 
   var before = host.asked.length;
-  await setVal('[data-d="a.shortExitMinutes"]', '11');
+  await setVal('#short-exit-a', '11');
   ok('כל שמירה נשאלת מאיזה יום היא חלה', host.asked.length > before, host.asked.join(' / '));
   eq('וברירת המחדל היא היום', W().Model.scheduleFor(today()).a.shortExitMinutes, 11);
   ok('והשורה נעלמת אחרי השמירה',
-     q('#pending-sched').classList.contains('is-hidden'));
+     q('#pending-grades').classList.contains('is-hidden'));
 
   // Backing out of the date dialog writes nothing - and leaves the edit
   // waiting, so שמירה can be pressed again with another date instead of the
   // whole thing having to be retyped. ביטול on the card is what throws it away.
   host.applyFrom = 'cancel';
-  await setVal('[data-d="a.shortExitMinutes"]', '44');
+  await setVal('#short-exit-a', '44');
   eq('ביטול בחלון אינו כותב דבר', W().Model.scheduleFor(today()).a.shortExitMinutes, 11);
-  ok('והשינוי נשאר ממתין', !q('#pending-sched').classList.contains('is-hidden'));
-  eq('והשדה עדיין מציג את מה שהוקלד', q('[data-d="a.shortExitMinutes"]').value, '44');
+  ok('והשינוי נשאר ממתין', !q('#pending-grades').classList.contains('is-hidden'));
+  eq('והשדה עדיין מציג את מה שהוקלד', q('#short-exit-a').value, '44');
   host.applyFrom = 'now';
-  await click('[data-pending-cancel="sched"]');
-  eq('ביטול בכרטיס מחזיר את השדה', q('[data-d="a.shortExitMinutes"]').value, '11');
-  ok('והשורה נעלמת', q('#pending-sched').classList.contains('is-hidden'));
+  await click('[data-pending-cancel="grades"]');
+  eq('ביטול בכרטיס מחזיר את השדה', q('#short-exit-a').value, '11');
+  ok('והשורה נעלמת', q('#pending-grades').classList.contains('is-hidden'));
 
   // Mid-month is the whole point: seder א moved a week ago and the days before
   // that go on being judged by the hours they were recorded under.

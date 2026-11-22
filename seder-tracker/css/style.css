@@ -144,6 +144,51 @@ input[type="text"], input[type="time"], input[type="number"], select, textarea {
   padding: 6px 10px;
 }
 textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+
+/* Every tick box in the plugin is drawn as a switch: a pill in the plugin's
+   colour with a knob that slides from the start side to the end side when it
+   is on. The real checkbox is kept underneath, so clicking, the keyboard and
+   the labels work exactly as before. */
+input[type="checkbox"] {
+  appearance: none; -webkit-appearance: none;
+  position: relative; flex: none; box-sizing: border-box;
+  width: 34px; height: 20px; margin: 0; vertical-align: middle;
+  border-radius: var(--radius-pill); background: var(--color-outline);
+  cursor: pointer; transition: background 0.15s ease;
+}
+input[type="checkbox"]::before {
+  content: ""; position: absolute; top: 2px; inset-inline-start: 2px;
+  width: 16px; height: 16px; border-radius: 50%;
+  background: var(--color-surface); box-shadow: 0 1px 2px var(--color-scrim);
+  transition: inset-inline-start 0.15s ease;
+}
+input[type="checkbox"]:checked { background: var(--color-primary); }
+input[type="checkbox"]:checked::before { background: var(--color-on-primary); }
+input[type="checkbox"]:checked::before { inset-inline-start: 16px; }
+input[type="checkbox"]:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+input[type="checkbox"]:disabled { opacity: 0.4; cursor: default; }
+/* A tick beside its words is laid out as text, not as a flex row. Flex centres
+   the circle on the line box, and where the letters sit inside that box is up
+   to the font - Otzaria's font put them visibly above the circle's middle.
+   `vertical-align: middle` centres the circle on the letters themselves
+   (baseline plus half the x-height), whatever font the user has chosen. */
+.check-grid label.check, label.check, .date-none { display: inline-block; white-space: nowrap; }
+.check-grid label.check > input, label.check > input, .date-none > input { vertical-align: middle; margin: 0; margin-inline-end: 6px; }
+/* Some boxes are a tick rather than a switch: the grades, the study days and
+   the period form. There a full circle that fills with the plugin's colour and
+   a tick in the theme's contrast colour reads better than a row of switches. */
+input[type="checkbox"].tick { width: 20px; height: 20px; border-radius: 50%;
+  background: transparent; border: 2px solid var(--color-on-surface-variant); }
+input[type="checkbox"].tick:checked { border-color: var(--color-primary); background: var(--color-primary); }
+/* The tick is a mask painted in the theme's on-primary colour, so it stays
+   readable whatever colour Otzaria's theme gives the circle. */
+input[type="checkbox"].tick::before {
+  inset: 0; width: auto; height: auto; border-radius: 0; box-shadow: none;
+  background: transparent; transition: none;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E") center / 14px no-repeat;
+          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E") center / 14px no-repeat;
+}
+input[type="checkbox"].tick:checked::before { inset: 0; background: var(--color-on-primary); }
 label { font-size: 0.9em; color: var(--color-on-surface-variant); }
 
 /* ------------------------------------------------------------ punch bar */
@@ -230,15 +275,31 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
    them equal width, so the stack is a tidy block rather than a ragged one. */
 .corner-actions {
   position: fixed; inset-block-end: 16px; left: 16px;
-  display: flex; flex-direction: column; align-items: stretch; gap: 8px;
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
   z-index: 5;
 }
 .corner-actions .btn {
-  background: var(--color-surface);
+  display: flex; align-items: center; justify-content: center;
+  width: 44px; height: 44px; flex: none; padding: 0; border-radius: 50%;
+  background: var(--color-primary); color: var(--color-on-primary);
+  border-color: transparent;
   box-shadow: 0 1px 4px var(--color-scrim);
   white-space: nowrap;
 }
-.corner-actions .btn:hover { background: var(--color-primary-subtle); }
+.corner-actions .btn:hover { background: var(--color-primary); opacity: 0.9; }
+.corner-actions .btn-icon { width: 20px; height: 20px; flex: none; }
+/* The name of an icon-only button, shown on hover. Drawn here rather than left
+   to the browser's own tooltip, which Otzaria's window does not show. It opens
+   to the right, away from the corner. */
+.corner-actions .btn { position: relative; }
+.corner-actions .btn::after {
+  content: attr(aria-label); position: absolute; top: 50%; left: calc(100% + 8px);
+  transform: translateY(-50%); white-space: nowrap; pointer-events: none;
+  background: var(--color-on-surface); color: var(--color-surface);
+  font-size: 0.8em; font-weight: 400; padding: 4px 10px; border-radius: var(--radius-sm);
+  opacity: 0; transition: opacity 0.12s ease; z-index: 1;
+}
+.corner-actions .btn:hover::after, .corner-actions .btn:focus-visible::after { opacity: 1; }
 /* Room for the corner stack, so the end of a long month is not sitting
    underneath it once the user has scrolled all the way down. */
 #view-month, #view-report { padding-bottom: 72px; }
@@ -411,6 +472,27 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
    table starts, not a wall it has to fold its text against. */
 .tbl-a5 { width: fit-content; min-width: min(148mm, 100%); max-width: 100%; }
 .tbl-a5 .tbl th, .tbl-a5 .tbl td { white-space: nowrap; }
+/* Every seder column has the same fixed width: a chip holding the hours and
+   a lateness after them, and no more. A column of nothing but "עתידי" keeps
+   that width rather than shrinking to the word, and a longer chip still
+   widens its own column. The table never starts narrower than A5, and the
+   width it has to spare used to go to whichever column held the longest
+   text: the notes in a month that had any, and in a month with none yet a
+   chip with hours and lateness, which then stood at its two edges with a
+   hole between them. Now the spare goes to the notes when there are any,
+   and otherwise to the date and the day - never into a chip. Inside the
+   chip the lateness sits right after the hours. */
+.tbl-a5 .tbl th.seder-col { width: 11em; }
+/* A narrow screen has no width to spare, and a fixed column would only push
+   the table off the side: there the columns size to their chips. */
+@media (max-width: 560px) { .tbl-a5 .tbl th.seder-col { width: auto; } }
+.tbl-a5 .tbl .chip { justify-content: flex-start; }
+/* The seder columns: the header, the "—" and a day-off label stand in the
+   middle of the column, over the chip, and the columns keep a clear gap
+   between them. Written after the squeeze rules above so it wins over them. */
+.tbl-a5 .tbl th.seder-col, .tbl-a5 .tbl td.seder-col {
+  text-align: center; padding-inline: 14px;
+}
 .tbl .note-col {
   overflow-wrap: anywhere;
   line-height: 1.35;
@@ -431,10 +513,13 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
 
 /* ---------------------------------------------------------------- cards */
 .card {
-  background: var(--color-surface-container-highest);
+  /* The host's own colour, as on the settings and summary pages; the flat grey
+     left the day window the one place the theme did not reach. */
+  background: var(--color-card-tint);
   border-radius: var(--radius-md); padding: 14px 16px; margin-bottom: 12px;
 }
-.card-title { margin: 0 0 10px; font-size: 1.02em; font-weight: 600; }
+/* Headings stand in the middle of their card, not against its edge. */
+.card-title { margin: 0 0 10px; font-size: 1.02em; font-weight: 600; text-align: center; }
 .card-sub { font-size: 0.85em; color: var(--color-on-surface-variant); margin: -6px 0 10px; }
 .cards-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; }
 
@@ -531,7 +616,7 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
 
 .sub-label {
   font-size: 0.9em; color: var(--color-on-surface-variant); margin: 10px 0 6px;
-  font-weight: 600;
+  font-weight: 600; text-align: center;
 }
 
 /* Which months a rule change reaches. Quiet when you are on the current month,
@@ -555,10 +640,12 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
 
 
 /* Three dropdowns that behave as one field. */
-.date-heb { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+/* One line: "ללא תאריך" belongs to the date beside it, so it stays on the
+   same row rather than dropping under the dropdowns; they give up width. */
+.date-heb { display: flex; gap: 4px; align-items: center; flex-wrap: nowrap; }
 .date-heb select { padding: 5px 4px; min-width: 0; flex: 1 1 auto; }
 .date-heb.is-empty select { opacity: 0.5; }
-.date-none { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.date-none { flex: 0 0 auto; }
 .date-none span { font-size: 0.85em; }
 
 /* Checkboxes on a shared grid, so the boxes form a column and the words start
@@ -568,14 +655,14 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
   display: grid; grid-template-columns: repeat(auto-fit, minmax(min(102px, 100%), 1fr));
   gap: 6px 10px; align-items: center;
 }
-.check-grid label { display: flex; align-items: flex-start; gap: 6px; margin: 0; min-width: 0; }
+.check-grid label { display: flex; align-items: center; gap: 6px; margin: 0; min-width: 0; }
 /* Wrap rather than clip: a truncated "מספר איחו…" is a setting the user cannot
    read, and these labels are the only thing saying what the box does. */
 .check-grid label > span { min-width: 0; line-height: 1.3; }
-.check-grid label > input { margin-top: 2px; flex-shrink: 0; }
+.check-grid label > input { margin: 0; flex-shrink: 0; }
 /* The study days are a short list of short words, so in the full-width card the
    grid pulled seven of them apart across the page. Kept as a plain row. */
-.check-grid.is-inline { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.check-grid.is-inline { display: flex; flex-wrap: wrap; gap: 6px 18px; justify-content: center; }
 /* Long labels need a wider track than the one-word weekday names do. */
 .check-grid.is-wide { grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); }
 
@@ -587,8 +674,9 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
 /* Not stretched. `.tbl` fills its container, which is right for a month of
    days and wrong here: five columns spread across a full-width card left a
    hand's width of nothing between the day boxes and the button beside them,
-   and every heading floated away from the field it names. */
-.hours-tbl { width: auto; margin-bottom: 8px; }
+   and every heading floated away from the field it names. Centred in the
+   card, so the space it does not need is shared on both sides. */
+.hours-tbl { width: auto; margin: 0 auto 8px; }
 .hours-tbl th { white-space: nowrap; }
 .hours-tbl td { vertical-align: middle; }
 .hours-tbl input[type="text"] {
@@ -605,13 +693,15 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
 .hours-tbl .hg-hours input[type="time"] { width: 7.5em; box-sizing: border-box; }
 .hours-tbl .hg-sep { color: var(--color-on-surface-variant); font-size: 0.9em; margin: 0 4px; }
 .hours-tbl .hg-num { white-space: nowrap; }
+.short-exit { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.short-exit input { width: 4em; box-sizing: border-box; }
 .hours-tbl .hg-num input { width: 4em; min-width: 0; box-sizing: border-box; }
 .hours-tbl .day-box {
   display: inline-flex; align-items: center; gap: 3px; margin: 0 3px 0 0;
   font-size: 0.85em; white-space: nowrap;
 }
 .hours-tbl .day-box input { margin: 0; }
-.hours-tbl .icon-btn.is-small { font-size: 0.9em; padding: 0; line-height: 1; }
+.hours-tbl .icon-btn.is-small { width: 20px; height: 20px; font-size: 0.7em; padding: 0; line-height: 1; }
 .hours-tbl input.is-pending { border-color: var(--color-error); }
 .hours-tbl .is-pending-note { color: var(--color-error); margin: 4px 0 0; white-space: normal; }
 
@@ -639,6 +729,7 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
 .field-row > label { min-width: 8em; }
 .warn { color: var(--color-error); font-size: 0.86em; margin-top: 6px; }
 .hint { font-size: 0.82em; color: var(--color-on-surface-variant); margin-top: 6px; }
+.form-grid .grid-note { grid-column: 2; margin: -4px 0 0; text-align: center; }
 
 /* ------------------------------------------------------------- overlay */
 .scrim {
@@ -653,7 +744,7 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
 }
 .panel-head {
   display: flex; align-items: center; gap: 10px; padding: 12px 16px;
-  background: var(--color-surface-container-high); flex-shrink: 0;
+  background: var(--color-card-tint); flex-shrink: 0;
 }
 .panel-title { margin: 0; font-size: 1em; font-weight: 600; flex: 1; }
 .panel-body { padding: 16px; overflow-y: auto; }
@@ -665,7 +756,7 @@ label { font-size: 0.9em; color: var(--color-on-surface-variant); }
 .panel.is-narrow { width: min(440px, 100%); }
 .panel-foot {
   display: flex; gap: 8px; padding: 12px 16px; flex-shrink: 0;
-  background: var(--color-surface-container-high);
+  background: var(--color-card-tint);
 }
 .ask-what {
   margin: 0 0 14px; font-size: 0.9em; line-height: 1.5;

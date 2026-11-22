@@ -6,12 +6,21 @@
  * plugin offers the arrival where the user already is: a message from the
  * background instance, inside the app, with nothing to open.
  *
- * Two host facts shape everything below.
+ * Three host facts shape everything below.
  *
  * The question is a tappable message: the tap itself records the arrival.
  * That needs a 0.9.97 host, which `minAppVersion` guarantees. If the host
  * still refuses the tappable strip, a plain message says the same thing
  * without the button, so the feature degrades rather than disappears.
+ *
+ * The message is drawn inside Otzaria's own window and taken down after six
+ * seconds, and the host answers "shown" whether or not anyone could see it:
+ * minimised, behind another window, or on a screen that sleep had switched
+ * off. On 2026-09-14 and -15 the reminder went out on time both mornings and
+ * was lost exactly that way. The SDK has no way to ask whether the window is
+ * on screen, so a question put up by the clock or at startup is marked as
+ * shown but not `seen`, and the user's first move around Otzaria after it -
+ * the only sign that someone is looking - puts it up once more. See `check`.
  *
  * The background instance runs alongside the visible tab rather than instead of
  * it, so the records this module reads may have been changed under it by the
@@ -22,9 +31,12 @@
  */
 var Reminder = (function () {
 
-  // Which seder the user has already been asked about. One key is enough: the
+  // Which seder the user has already been asked about, and whether that was
+  // at a moment someone was using Otzaria (`seen`). One key is enough: the
   // question is only ever about the seder running now, and the clock only moves
-  // forward, so a newer mark can never be one we still need.
+  // forward, so a newer mark can never be one we still need. Stored as
+  // { mark, seen }; a bare string is a mark from 2.3.7 or earlier, which was
+  // always put up by the clock or at startup and so reads as not seen.
   var ASKED_KEY = 'reminder:asked';
   // The tap arrives as the SDK's own `ui.messageClicked`, the only event name
   // the host's validator accepts; the payload's `kind` says what the message
@@ -39,7 +51,7 @@ var Reminder = (function () {
   var SETTINGS_TTL_MS = 15000;
 
   var settingsReadAt = 0;
-  var askedMark = null;
+  var asked = null;
   var asking = false;
 
   function nowMinutes() {
@@ -50,7 +62,9 @@ var Reminder = (function () {
 
   async function getAsked() {
     var res = await Otzaria.call('storage.get', { key: ASKED_KEY });
-    return (res && res.success) ? res.data : null;
+    var v = (res && res.success) ? res.data : null;
+    if (typeof v === 'string') return { mark: v, seen: false };
+    return (v && typeof v.mark === 'string') ? { mark: v.mark, seen: !!v.seen } : null;
   }
 
   /**
@@ -85,8 +99,8 @@ var Reminder = (function () {
 
   /**
    * Put the question in front of the user: the message itself. A tap on it
-   * records the arrival, and until then it stays out of the way at the bottom
-   * of the screen.
+   * records the arrival. Otzaria keeps it at the bottom of its own window for
+   * six seconds and then takes it down.
    *
    * Kept to one short line. Otzaria draws this strip itself and sizes it to
    * the text, so every word costs screen: the opening time and the "no
@@ -125,10 +139,11 @@ var Reminder = (function () {
     Model.clearCache();
     await Model.loadMonth(dayKey.slice(0, 7));
 
-    // The message can sit on screen for hours, or overnight. A tap that comes
-    // after the seder ended - or on another day - must not write an arrival
-    // into a seder that is over: the record would say the user came at 14:00
-    // to a seder that ended at 13:00.
+    // The message is up for six seconds, but one put up in the last seconds of
+    // a seder - or a tap the host delivers late - can still land after the
+    // seder ended, or on another day. That must not write an arrival into a
+    // seder that is over: the record would say the user came at 13:01 to a
+    // seder that ended at 13:00.
     var now = nowMinutes();
     var def = Model.defFor(sederId, dayKey);
     var s = Calc.toMinutes(def.start), e = Calc.toMinutes(def.end);
@@ -147,6 +162,15 @@ var Reminder = (function () {
   /**
    * Decide, from storage, whether to ask - and ask.
    *
+   * At most twice per seder. The clock and Otzaria's startup put it up once,
+   * as they always did - that is what reaches someone reading the same page
+   * without moving. Nothing tells the plugin whether anyone could see it, so
+   * that one is marked not `seen`, and the user's first move around Otzaria
+   * after it (`present`) puts it up once more and marks it seen. A question
+   * first put up on such a move is seen at once and not repeated. Version
+   * 2.3.8 tried showing only on a move and was dropped before release: the
+   * reader on the same page then saw nothing at all.
+   *
    * The mark is written only once the question has actually reached the user.
    * It used to be written first, to stop two wake-ups arriving together from
    * asking twice - but that also meant a question the host refused to show
@@ -154,7 +178,7 @@ var Reminder = (function () {
    * the day, with nothing anywhere to say why. The double-ask is held off by
    * `asking` instead, which costs nothing and cannot outlive the attempt.
    */
-  async function check() {
+  async function check(present) {
     await Model.loadSettings();
     settingsReadAt = Date.now();
     var s = Model.getSettings();
@@ -177,16 +201,17 @@ var Reminder = (function () {
     if (rec && ((rec.events && rec.events.length) || rec.absent)) return false;
 
     var mark = dayKey + ':' + def.id;
-    askedMark = await getAsked();
-    if (askedMark === mark || asking) return false;
+    asked = await getAsked();
+    if (asking) return false;
+    if (asked && asked.mark === mark && (asked.seen || !present)) return false;
 
     asking = true;
     try {
       if (!await show(def, dayKey)) return false;
       // The mark is written before `asking` is released: a second wake-up
       // arriving between the two used to find neither and ask again.
-      askedMark = mark;
-      await Otzaria.call('storage.set', { key: ASKED_KEY, value: mark });
+      asked = { mark: mark, seen: !!present };
+      await Otzaria.call('storage.set', { key: ASKED_KEY, value: asked });
     } finally {
       asking = false;
     }
@@ -195,7 +220,7 @@ var Reminder = (function () {
 
   /**
    * The entry point every wake-up goes through - the timer, app startup, and
-   * the user's own movement around Otzaria.
+   * the user's own movement around Otzaria. Only the last passes `present`.
    *
    * Most wake-ups can be answered without touching the host at all: outside the
    * hours of both sedarim, and once this seder has been asked about, no reading
@@ -206,7 +231,7 @@ var Reminder = (function () {
    * Errors are swallowed. A failed reminder must not take down the instance it
    * runs in, and the background one has nobody to report to.
    */
-  async function wake(force) {
+  async function wake(force, present) {
     try {
       var s = Model.getSettings();
       var fresh = s && (Date.now() - settingsReadAt) < SETTINGS_TTL_MS;
@@ -215,9 +240,9 @@ var Reminder = (function () {
         var dayKey = Hebcal.todayKey();
         var def = windowNow(dayKey, nowMinutes());
         if (!def) return false;
-        if (askedMark === dayKey + ':' + def.id) return false;
+        if (asked && asked.mark === dayKey + ':' + def.id && (asked.seen || !present)) return false;
       }
-      return await check();
+      return await check(present);
     } catch (e) {
       // Swallowed, but not silently: a reminder that dies every minute with no
       // trace was the worst kind of quiet.
