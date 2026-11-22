@@ -606,6 +606,168 @@ scenario('חיסור והערה', async function () {
   eq('ההערה שרדה את ביטול החיסור', rec(day, 'a').note, 'חתונה במשפחה');
 });
 
+// ------------------------------------------------------- notes across panels
+/* The last panel's content used to stay in the page, hidden, and its note box
+   was read as the next panel's draft. Closing then wrote it: a note turned up
+   on the next seder opened, and an empty box deleted the next seder's note -
+   by opening it and nothing more. These open one seder after another, which
+   none of the scenarios above did. */
+function noteChip(day, sid) { return q('.chip[data-day="' + day + '"][data-seder="' + (sid || 'a') + '"]'); }
+function noteOf(day, sid) { var r = rec(day, sid || 'a'); return r ? (r.note || '') : ''; }
+function noteBox() { var b = q('#seder-note'); return b ? b.value : null; }
+function noteSaves() { return host.toasts.filter(function (t) { return t.indexOf('ההערה נשמרה') >= 0; }).length; }
+/** A day next to `day` that is on screen, in the same month. */
+function noteNeighbour(day) {
+  var H = W().Hebcal;
+  var other = H.absoluteToKey(H.keyToAbsolute(day) - 1);
+  if (!noteChip(other)) other = H.absoluteToKey(H.keyToAbsolute(day) + 1);
+  if (!noteChip(other)) throw new Error('no neighbouring chip for ' + day);
+  return other;
+}
+async function noteWrite(day, text, sid) {
+  await click(noteChip(day, sid));
+  q('#seder-note').value = text;
+  await click('#save-note');
+  await click('#panel-close');
+}
+/** A note already in storage before the plugin starts - written by an older version. */
+function seedNoteDaysBack(n, text) {
+  var base = seedOpenToday();
+  return function () {
+    base();
+    var d = new Date(); d.setDate(d.getDate() - n);
+    var k = d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+    var m = {};
+    m[k] = { a: { events: [], note: text } };
+    localStorage.setItem('otzstub:m:' + k.slice(0, 7), JSON.stringify(m));
+  };
+}
+
+scenario('הערה אינה עוברת לסדר שנפתח אחריה', async function () {
+  await boot(seedOpenToday());
+  var x = await pastDay(3), y = noteNeighbour(x);
+  await noteWrite(x, 'הערה של יום אחד');
+  var saves = noteSaves();
+  await click(noteChip(y));
+  eq('היום השני נפתח בלי הערה', noteBox(), '');
+  await click('#panel-close');
+  eq('ולא נכתבה לו הערה בסגירה', noteOf(y), '');
+  eq('ולא נאמר "ההערה נשמרה"', noteSaves() - saves, 0);
+  // The other seder of the same day, likewise.
+  await click(noteChip(x, 'b'));
+  eq('סדר ב׳ באותו יום נפתח בלי הערה', noteBox(), '');
+  await click('#panel-close');
+  eq('ולא נכתבה לו', noteOf(x, 'b'), '');
+  eq('וההערה של היום הראשון במקומה', noteOf(x), 'הערה של יום אחד');
+});
+
+scenario('פתיחה בלבד אינה מוחקת הערה', async function () {
+  await boot(seedNoteDaysBack(3, 'הערה ישנה'));
+  var x = await pastDay(3), y = noteNeighbour(x);
+  eq('ההערה הישנה קיימת', noteOf(x), 'הערה ישנה');
+  // A seder with no note, looked at and closed, and then the one with the note.
+  await click(noteChip(y));
+  await click('#panel-close');
+  await click(noteChip(x));
+  eq('נפתחת עם ההערה שלה', noteBox(), 'הערה ישנה');
+  await click('#panel-close');
+  eq('וההערה שרדה', noteOf(x), 'הערה ישנה');
+});
+
+scenario('מחיקת הערה אינה נוגעת בהערה של יום אחר', async function () {
+  await boot(seedOpenToday());
+  var x = await pastDay(3), y = noteNeighbour(x);
+  await noteWrite(x, 'X');
+  await noteWrite(y, 'Y');
+  await click(noteChip(y));
+  eq('היום השני נפתח עם ההערה שלו', noteBox(), 'Y');
+  q('#seder-note').value = '';
+  await click('#save-note');
+  await click('#panel-close');
+  eq('נמחקה ביום השני', noteOf(y), '');
+  await click(noteChip(x));
+  eq('היום הראשון נפתח עם ההערה שלו', noteBox(), 'X');
+  await click('#panel-close');
+  eq('וההערה שלו שרדה', noteOf(x), 'X');
+});
+
+scenario('שמירת שעות אינה כותבת הערה של סדר אחר', async function () {
+  await boot(seedNoteDaysBack(3, 'הערה של יום אחר'));
+  var x = await pastDay(3), y = noteNeighbour(x);
+  await click(noteChip(x));
+  await click('#panel-close');
+  await click(noteChip(y));
+  var def = W().Model.defFor('a', y);
+  q('#new-in').value = def.start;
+  q('#new-out').value = def.end;
+  await click('#add-seg');
+  ok('השעות נשמרו', !!rec(y, 'a') && rec(y, 'a').events.length === 2);
+  eq('בלי הערה זרה', noteOf(y), '');
+});
+
+scenario('סגירת המקטע אינה כותבת הערה של סדר אחר', async function () {
+  await boot(seedNoteDaysBack(3, 'הערה של יום אחר'));
+  var x = await pastDay(3);
+  await click(noteChip(x));
+  await click('#panel-close');
+  await click('#today-btn');
+  await click('[data-punch="a"]');            // an arrival today: a segment to close
+  await click(noteChip(today()));
+  ok('יש מקטע פתוח לסגור', !!q('#close-seg'));
+  await click('#close-seg');
+  eq('המקטע נסגר', rec(today(), 'a').events.length, 2);
+  eq('בלי הערה זרה', noteOf(today()), '');
+});
+
+scenario('הערה שהוקלדה נשמרת בכל דרך סגירה', async function () {
+  await boot(seedOpenToday());
+  var x = await pastDay(3), y = noteNeighbour(x);
+  // Typed, then redrawn under the user's hands - the box keeps what was typed.
+  await click(noteChip(x));
+  q('#seder-note').value = 'הוקלד';
+  await click('#toggle-absent');
+  eq('ההקלדה שרדה ציור מחדש', noteBox(), 'הוקלד');
+  await click('#panel-close');
+  eq('ונשמרה בסגירה', noteOf(x), 'הוקלד');
+  // Escape.
+  await click(noteChip(y));
+  q('#seder-note').value = 'באסקייפ';
+  D().dispatchEvent(new (W().KeyboardEvent)('keydown', { key: 'Escape', bubbles: true }));
+  await settle();
+  eq('Escape שומר', noteOf(y), 'באסקייפ');
+  // A press on the dark area.
+  await click(noteChip(y));
+  q('#seder-note').value = 'ברקע';
+  mouse(q('#scrim'), 'mousedown');
+  await settle();
+  eq('לחיצה על הרקע שומרת', noteOf(y), 'ברקע');
+  // Emptied and closed is how a note is deleted.
+  await click(noteChip(y));
+  q('#seder-note').value = '';
+  await click('#panel-close');
+  eq('ריקון וסגירה מוחקים', noteOf(y), '');
+  eq('ולא נוגעים ביום האחר', noteOf(x), 'הוקלד');
+});
+
+scenario('פאנל שנפתח מעל פאנל שומר את מה שהוקלד בראשון', async function () {
+  await boot(seedOpenToday());
+  var x = await pastDay(3), y = noteNeighbour(x);
+  await click(noteChip(x));
+  q('#seder-note').value = 'בראשון';
+  // A chip behind the dark area, reached by Tab.
+  await click(noteChip(y));
+  eq('הראשון נשמר', noteOf(x), 'בראשון');
+  eq('השני נפתח ריק', noteBox(), '');
+  await click('#panel-close');
+  eq('ולשני לא נכתב דבר', noteOf(y), '');
+  // The help, reached the same way, takes the panel's place likewise.
+  await click(noteChip(x));
+  q('#seder-note').value = 'לפני העזרה';
+  await click('#about-btn');
+  eq('העזרה שומרת את מה שהוקלד', noteOf(x), 'לפני העזרה');
+  await click('#panel-close');
+});
+
 // -------------------------------------------------------------------- views
 scenario('מעבר בין תצוגות וחודשים', async function () {
   await boot(seedOpenToday());
