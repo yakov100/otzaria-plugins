@@ -1,0 +1,23 @@
+# בדיקת שמירת סדרים בכל PR ובכל דחיפה ל-main, עם הוולידטור הרשמי של אוצריא
+# (אותן בדיקות שהחנות מריצה). בדיקה בלבד: publish כבוי במפורש, ואין כאן סודות.
+# אם יוגדרו בעתיד סודות לפרסום, לנעול קודם את ה-Action ל-SHA (היום @v1, כמו החנות).
+name: בדיקת התוסף
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Otzaria/otzaria-plugin-validator@v1
+        with:
+          path: seder-tracker
+          publish: 'false'
