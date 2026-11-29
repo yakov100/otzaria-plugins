@@ -9,3 +9,10 @@ pack.err
 
 # הרשאות מקומיות של Claude Code - אישיות למכונה
 .claude/settings.local.json
+
+# עותק מקומי של תיעוד ה-SDK של אוצריא. הרישיון של אוצריא לא מתיר להפיץ אותו,
+# והמאגר הזה ציבורי. המקור: https://github.com/Otzaria/otzaria/tree/dev/docs/plugin-sdk
+docs/
+
+# חבילות בנויות. הן נבנות מהקוד ומופצות דרך חנות התוספים, לא דרך git.
+*.otzplugin

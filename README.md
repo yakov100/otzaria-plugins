@@ -6,7 +6,7 @@
 
 ```
 otzaria-plugins/
-├── docs/            תיעוד ה-SDK הרשמי (עותק מקומי, ראה "רענון" למטה)
+├── docs/            תיעוד ה-SDK הרשמי (עותק מקומי שלא נשמר ב-git, ראה "רענון" למטה)
 └── <שם-התוסף>/      תיקיית תוסף — manifest.json בשורש שלה
 ```
 
@@ -45,7 +45,9 @@ XSS, הרשאות מיותרות, ו-API חדש מדי לגרסה שהמשתמש
 
 ## רענון התיעוד
 
-התיעוד ב-`docs/` הוא עותק מ-`Otzaria/otzaria@dev` והוא זז מהר. לרענון:
+התיעוד ב-`docs/` הוא עותק מקומי מ-`Otzaria/otzaria@dev`, והוא לא נשמר ב-git:
+הרישיון של אוצריא לא מתיר להפיץ אותו. המקור:
+<https://github.com/Otzaria/otzaria/tree/dev/docs/plugin-sdk>. הוא זז מהר. לרענון:
 
 ```bash
 powershell -File $HOME/.claude/skills/otzaria-plugin/scripts/otzlint.ps1 -RefreshSpec
